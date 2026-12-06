@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/bitmap.h>
 
 #include <algorithm>
 #include <array>
@@ -100,6 +101,31 @@ std::vector<uint8_t> normalize(const ZXing::ImageView& image, const std::array<j
 }
 
 } // namespace
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_tsd_czsetcollector_NativeDataMatrix_copyLuminance(JNIEnv* env, jobject, jobject bitmap, jobject buffer,
+    jint left, jint top, jint width, jint height)
+{
+    AndroidBitmapInfo info{};
+    auto* output = static_cast<uint8_t*>(env->GetDirectBufferAddress(buffer));
+    if (!output || left < 0 || top < 0 || width <= 0 || height <= 0 ||
+        int64_t(width) * height > env->GetDirectBufferCapacity(buffer) ||
+        AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS ||
+        info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
+        int64_t(left) + width > info.width || int64_t(top) + height > info.height)
+        return JNI_FALSE;
+
+    void* pixels = nullptr;
+    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS)
+        return JNI_FALSE;
+    for (int y = 0; y < height; ++y) {
+        const auto* source = static_cast<const uint8_t*>(pixels) + int64_t(top + y) * info.stride + left * 4;
+        for (int x = 0; x < width; ++x, source += 4)
+            *output++ = static_cast<uint8_t>((77 * source[0] + 150 * source[1] + 29 * source[2] + 128) >> 8);
+    }
+    AndroidBitmap_unlockPixels(env, bitmap);
+    return JNI_TRUE;
+}
 
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_tsd_czsetcollector_NativeDataMatrix_readWindow(JNIEnv* env, jobject, jobject buffer,

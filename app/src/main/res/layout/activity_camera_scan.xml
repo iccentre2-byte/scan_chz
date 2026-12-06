@@ -22,6 +22,7 @@
             android:textColor="#FFFFFF" />
 
         <TextView
+            android:id="@+id/cameraTitle"
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
@@ -70,6 +71,19 @@
             android:layout_width="match_parent"
             android:layout_height="match_parent"
             android:importantForAccessibility="no" />
+
+        <TextView
+            android:id="@+id/cameraPhotoTiming"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="top|center_horizontal"
+            android:layout_marginTop="8dp"
+            android:background="#CC15221D"
+            android:paddingHorizontal="8dp"
+            android:paddingVertical="4dp"
+            android:textColor="#D1F9DC"
+            android:textSize="13sp"
+            android:visibility="gone" />
     </FrameLayout>
 
     <LinearLayout
@@ -100,6 +114,15 @@
             android:minHeight="42dp"
             android:textColor="#FFFFFF"
             android:textSize="15sp" />
+
+        <androidx.appcompat.widget.SwitchCompat
+            android:id="@+id/cameraPhotoMode"
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:enabled="false"
+            android:paddingHorizontal="8dp"
+            android:text="Серия снимков"
+            android:textColor="#FFFFFF" />
 
         <androidx.appcompat.widget.SwitchCompat
             android:id="@+id/liveMode"

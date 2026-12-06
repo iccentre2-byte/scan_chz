@@ -18,6 +18,24 @@ object SessionAccounting {
     fun emptyForImport(snapshot:Snapshot):Boolean=snapshot.current==null && snapshot.jobs.isEmpty() &&
         (snapshot.sessions==null || snapshot.sessions.entries.isEmpty() && snapshot.sessions.jobSessions.isEmpty() && snapshot.sessions.activeSessionId==null)
 
+    fun awaitingFirstBox(before: Snapshot): Boolean {
+        val ledger = before.sessions ?: return false
+        val session = active(before) ?: return false
+        return before.current == null && session.id !in ledger.jobSessions.values
+    }
+
+    fun changeProfileBeforeFirstBox(before: Snapshot, expectedSession: String, profile: OrganizationProfile): Snapshot {
+        require(active(before)?.id == expectedSession && awaitingFirstBox(before)) {
+            "Профиль можно сменить до начала сборки первого набора."
+        }
+        val validator = WorkSession().apply { enter(profile, null) }
+        val ledger = checkNotNull(before.sessions)
+        val frozen = checkNotNull(validator.profile)
+        return before.copy(sessions = ledger.copy(entries = ledger.entries.map {
+            if (it.id == expectedSession) it.copy(profile = frozen) else it
+        }))
+    }
+
     fun begin(before:Snapshot,profile:OrganizationProfile,now:Long,id:String=UUID.randomUUID().toString()):Snapshot {
         require(before.current==null){"Сначала завершите незавершённый набор"}
         require(active(before)==null){"Рабочая сессия уже открыта"}

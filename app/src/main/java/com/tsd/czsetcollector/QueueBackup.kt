@@ -25,13 +25,15 @@ object QueueBackup {
         val all = jobs.asJsonArray.toList() + if (current != null && !current.isJsonNull) listOf(current) else emptyList()
         for (element in all) {
             val j = BackupJson.objectValue(element)
-            BackupJson.keys(j, setOf("schemaVersion", "id", "environment", "inn", "pg", "template", "setCode", "children", "status", "detail", "uploaded"), setOf("documentId"))
+            BackupJson.keys(j, setOf("schemaVersion", "id", "environment", "inn", "pg", "template", "setCode", "children", "status", "detail", "uploaded"),
+                setOf("documentId", "transferStarted"))
             require(BackupJson.integer(j["schemaVersion"]) == 1) { "Неизвестная версия задания" }
             java.util.UUID.fromString(BackupJson.string(j, "id", 36))
             listOf("environment", "inn", "pg", "setCode", "status").forEach { BackupJson.string(j, it) }
             BackupJson.string(j, "detail", 100000)
             j["documentId"]?.takeUnless { it.isJsonNull }?.let { BackupJson.string(j, "documentId", 512) }
             BackupJson.boolean(j["uploaded"])
+            j["transferStarted"]?.let { BackupJson.boolean(it) }
             require(BackupJson.string(j, "status") in states) { "Неизвестный статус задания" }
             val t = BackupJson.objectValue(j["template"])
             BackupJson.keys(t, setOf("setGtin", "expected")); BackupJson.string(t, "setGtin", 64)

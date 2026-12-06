@@ -1,17 +1,25 @@
 package com.tsd.czsetcollector
 
 import android.graphics.Rect
-import androidx.camera.core.ImageProxy
 import kotlin.math.abs
 
 internal class CameraFrameDecoder {
     private val reader = NativeDataMatrix
     private var regionIndex = 0
 
-    fun read(image: ImageProxy): List<CameraDetection> {
-        val full = Rect(image.cropRect)
-        val detections = reader.read(image, full, detail = false).toMutableList()
+    fun read(frame: MatrixFrame, stillRegion: Int? = null,
+             onFullFrame: ((List<CameraDetection>) -> Unit)? = null): List<CameraDetection> {
+        val full = frame.crop
+        val detections = reader.read(frame, full, detail = false).toMutableList()
+        onFullFrame?.invoke(detections)
         if (full.width() < 320 || full.height() < 320) return detections
+        if (stillRegion != null) {
+            detections.indices.asSequence().filter { detections[it].decodedKey == null }.take(2).forEach { index ->
+                reader.refine(frame, full, detections[index])?.let { detections[index] = it }
+            }
+            mergeRegion(frame, scanRegion(full, stillRegion), detections)
+            return detections
+        }
 
         // Advance through overlapping crops, checking the centre and every quadrant without
         // holding up the preview for five additional full passes on any one frame.
@@ -20,15 +28,21 @@ internal class CameraFrameDecoder {
         val unread = detections.filter { it.decodedKey == null }
         val candidate = if (index % 2 == 1 && unread.isNotEmpty()) unread[(index / 2) % unread.size] else null
         if (candidate != null) {
-            reader.refine(image, full, candidate)?.let { recovered ->
+            reader.refine(frame, full, candidate)?.let { recovered ->
                 detections[detections.indexOf(candidate)] = recovered
                 return detections
             }
         }
-        val crop = if (candidate == null) scanRegion(full, index / 2) else candidateRegion(full, candidate, image.imageInfo.rotationDegrees)
+        val crop = if (candidate == null) scanRegion(full, index / 2) else candidateRegion(full, candidate, frame.rotation)
+        mergeRegion(frame, crop, detections)
+        return detections
+    }
+
+    private fun mergeRegion(frame: MatrixFrame, crop: Rect, detections: MutableList<CameraDetection>) {
+        val full = frame.crop
         val (dx, dy) = rotatedCropOffset(full.left, full.top, full.right, full.bottom,
-            crop.left, crop.top, crop.right, crop.bottom, image.imageInfo.rotationDegrees)
-        for (detail in reader.read(image, crop, detail = true)) {
+            crop.left, crop.top, crop.right, crop.bottom, frame.rotation)
+        for (detail in reader.read(frame, crop, detail = true)) {
             for (i in detail.corners.indices step 2) {
                 detail.corners[i] += dx.toFloat()
                 detail.corners[i + 1] += dy.toFloat()
@@ -37,7 +51,6 @@ internal class CameraFrameDecoder {
             if (match < 0) detections.add(detail)
             else if (detections[match].decodedKey == null && detail.decodedKey != null) detections[match] = detail
         }
-        return detections
     }
 
     private fun scanRegion(full: Rect, index: Int): Rect {

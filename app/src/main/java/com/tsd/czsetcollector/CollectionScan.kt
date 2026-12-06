@@ -25,10 +25,20 @@ object CollectionScan {
     fun accept(before:Snapshot,profile:OrganizationProfile,code:String,save:(Snapshot)->Boolean):CollectionResult? {
         require(Codes.normalize(code)==code){"Некорректный код маркировки"}
         val used=before.jobs.firstOrNull {
-            it.status!="CANCELLED_LOCAL" && it.environment==profile.environment && (it.setCode==code || code in it.children)
+            it.reservesCodes(profile.environment) && (it.setCode==code || code in it.children)
         }
         return accept(before, profile, code, used, save)
     }
+
+    fun reservedCodes(before: Snapshot, environment: String): Set<String> = buildSet {
+        for (job in before.jobs) {
+            if (!job.reservesCodes(environment)) continue
+            add(job.setCode)
+            addAll(job.children)
+        }
+    }
+
+    private fun Job.reservesCodes(environment: String) = status != "CANCELLED_LOCAL" && this.environment == environment
 
     fun completeCameraBatch(before: Snapshot, profile: OrganizationProfile, codes: List<String>): CollectionResult {
         val current = before.current
@@ -40,7 +50,7 @@ object CollectionScan {
         }
         val used = mutableMapOf<String, Job>()
         for (job in before.jobs) {
-            if (job.status == "CANCELLED_LOCAL" || job.environment != profile.environment) continue
+            if (!job.reservesCodes(profile.environment)) continue
             if (job.setCode in requested) used.putIfAbsent(job.setCode, job)
             for (child in job.children) {
                 if (child in requested) used.putIfAbsent(child, job)
@@ -92,7 +102,7 @@ object CollectionScan {
             val gtin=code.substring(2,16);val expected=current.template.expected[gtin]?:0
             require(expected>0){"Этого GTIN нет в составе шаблона: $gtin"}
             require(current.children.count{it.substring(2,16)==gtin}<expected){"По GTIN $gtin уже набрано нужное количество"}
-            val changed=current.copy(children=(current.children+code).toMutableList())
+            val changed=current.copy(children=(current.children+code).toMutableList(), transferStarted=false)
             if(changed.children.size==changed.template.expected.values.sum()) {
                 changed.status="LOCAL_READY"
                 next=before.copy(current=null,jobs=(before.jobs+changed).toMutableList())

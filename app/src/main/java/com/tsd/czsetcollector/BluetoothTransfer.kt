@@ -13,9 +13,10 @@ internal object BluetoothTransfers {
     fun canShare(job: Job) = job.status == "LOCAL_READY" && !job.uploaded && job.documentId == null
 
     fun encode(transfer: BluetoothTransfer): String {
-        val payload = gson.toJson(transfer)
+        val portable = transfer.copy(job = transfer.job?.copy(transferStarted = null))
+        val payload = gson.toJson(portable)
         val encoded = BackupJson.wrap(FORMAT, payload)
-        check(decode(encoded) == transfer) { "Не удалось проверить файл передачи" }
+        check(decode(encoded) == portable) { "Не удалось проверить файл передачи" }
         return encoded
     }
 
