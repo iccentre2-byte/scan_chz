@@ -43,6 +43,28 @@ class CameraCollectionTests {
         assertEquals(listOf(extra), collection.completeCodes())
     }
 
+    @Test fun photoSeriesCombinesPacksSeenBeforeTheBoxAndDeduplicatesAcrossShots() {
+        val series = PhotoSeriesCodes()
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 2)), null, emptyList())
+        assertTrue(series.record(listOf("]d2" + pack, "not a code")).isEmpty())
+        assertEquals(listOf(pack), series.record(listOf(extra)))
+        val last = listOf(box, pack + "\u001d93abc", pack)
+        val states = collection.observe(last + series.record(last))
+        assertEquals(listOf(CameraCodeState.READ, CameraCodeState.READ, CameraCodeState.REJECTED),
+            states.take(last.size))
+        assertEquals(listOf(box, pack, extra), collection.completeCodes())
+    }
+
+    @Test fun differentBoxesInOnePhotoSeriesBlockCompletion() {
+        val series = PhotoSeriesCodes()
+        series.record(listOf(code(boxGtin, 4)))
+        val last = listOf(box, pack)
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 1)), null, emptyList())
+        collection.observe(last + series.record(last))
+        assertTrue(collection.boxConflict)
+        assertNull(collection.completeCodes())
+    }
+
     @Test fun completeBatchProducesOneJobAndLeavesExistingQueueUntouchedOnFailure() {
         val profile = OrganizationProfile("7707083893", template = Template(boxGtin, mapOf(packGtin to 1)))
         val before = SessionAccounting.begin(Snapshot(), profile, 1700000000000L)
