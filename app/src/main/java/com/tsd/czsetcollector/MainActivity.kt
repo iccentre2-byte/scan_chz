@@ -56,6 +56,7 @@ class MainActivity:AppCompatActivity() {
     private val work=WorkSession()
     private var dialogDepth=0
     private var editorOpen=false
+    private var profileActionsOpen=false
     private var editingIndex:Int?=null
     private var editorScanTarget:GtinInput?=null
     private val scanEcho=ScanEchoGuard()
@@ -167,6 +168,7 @@ class MainActivity:AppCompatActivity() {
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState);b=ActivityMainBinding.inflate(layoutInflater);setContentView(b.root)
         restoredCameraState = savedInstanceState?.getBundle("camera_dialog")
+        profileActionsOpen = savedInstanceState?.getBoolean("profile_actions_open") ?: false
         ViewCompat.setOnApplyWindowInsetsListener(b.root){view,insets->
             if(insets.isVisible(WindowInsetsCompat.Type.ime()) && workKeyboardCanHide()){
                 view.post{hideWorkKeyboard()}
@@ -190,6 +192,7 @@ class MainActivity:AppCompatActivity() {
                     pairMode -> {pairMode=false;pauseFlow();render()}
                     work.profile!=null -> requestProfilePage()
                     editorOpen -> closeProfileEditor()
+                    profileActionsOpen -> { profileActionsOpen = false; render() }
                     else -> {isEnabled=false;onBackPressedDispatcher.onBackPressed();isEnabled=true}
                 }
             }
@@ -235,6 +238,7 @@ class MainActivity:AppCompatActivity() {
     }
     override fun onSaveInstanceState(outState: Bundle) {
         cameraDialog?.takeUnless { it.identifyingBoxes }?.let { outState.putBundle("camera_dialog", it.saveState()) }
+        outState.putBoolean("profile_actions_open", profileActionsOpen)
         super.onSaveInstanceState(outState)
     }
     override fun onDestroy(){cameraDialog?.dismiss();scanFeedback?.pause();scope.cancel();mainHandler.removeCallbacksAndMessages(null);super.onDestroy()}
@@ -275,10 +279,9 @@ class MainActivity:AppCompatActivity() {
             check(work.profile==null && snapshot.current==null){"Профиль заблокирован на время работы"}
             saveProfile(inputProfile());closeProfileEditor();log("Профиль и состав сохранены")
         }}
-        b.btnEditProfile.setOnClickListener {
-            if(work.profile!=null || snapshot.current!=null)return@setOnClickListener
-            if(editorOpen)closeProfileEditor()else openProfileEditor(profiles[selected],selected)
-        }
+        b.btnProfileActions.setOnClickListener { profileActionsOpen = !profileActionsOpen; render() }
+        b.btnEditProfile.setOnClickListener { openProfileEditor(profiles[selected],selected) }
+        b.btnCloseProfileEditor.setOnClickListener { closeProfileEditor() }
         b.btnNewProfile.setOnClickListener {
             if(work.profile!=null || snapshot.current!=null || halted)return@setOnClickListener
             val base=profiles[selected]
@@ -307,7 +310,7 @@ class MainActivity:AppCompatActivity() {
                 if(editorOpen)saveProfile(p)
                 if(!beginTrackedSession(checkNotNull(work.profile))){work.leave(null);return@attempt}
             } catch(e:Exception) {work.leave(null);throw e}
-            editorOpen=false;editingIndex=null;editorScanTarget=null;clearScanInput();hideKeyboard();render()
+            profileActionsOpen=false;editorOpen=false;editingIndex=null;editorScanTarget=null;clearScanInput();hideKeyboard();render()
             scanResult=if(snapshot.current==null)"Готово к сканированию набора." else "Набор открыт. Продолжайте сканировать пачки."
             scanResultError=false;render()
             b.workPage.scrollTo(0,0);b.etScanInput.requestFocus()
@@ -507,18 +510,20 @@ class MainActivity:AppCompatActivity() {
             showSoftInputOnFocus = false
         }
         lateinit var dialog: AlertDialog
+        var openCameraAfterDismiss = false
         val readInput = Runnable { deleteReader?.invoke(input.text.toString()) }
         val builder = guardDialog(onDismiss = {
             mainHandler.removeCallbacks(readInput)
             deleteReader = null
             deleteScanDialog = null
+            if (openCameraAfterDismiss) openDeleteCamera()
         }).setTitle("Удалить набор")
             .setMessage("Считайте Data Matrix коробки ранее собранного набора.")
             .setView(input)
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Найти", null)
         if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-            builder.setNeutralButton("Камера") { _, _ -> b.root.post { openDeleteCamera() } }
+            builder.setNeutralButton("Камера") { _, _ -> openCameraAfterDismiss = true }
         }
         dialog = builder.create()
         deleteScanDialog = dialog
@@ -955,7 +960,9 @@ class MainActivity:AppCompatActivity() {
         b.tvScanResult.setTextColor(resultColors.foreground)
         b.tvScanResult.setBackgroundColor(resultColors.background)
         b.profileEditor.visibility=if(editorOpen)View.VISIBLE else View.GONE
-        b.btnEditProfile.text=if(editorOpen)"Закрыть настройки без сохранения" else "Настроить профиль"
+        b.btnProfileActions.visibility=if(editorOpen)View.GONE else View.VISIBLE
+        b.btnProfileActions.text=if(profileActionsOpen)"Скрыть управление профилями" else "Управление профилями"
+        b.profileActions.visibility=if(profileActionsOpen && !editorOpen)View.VISIBLE else View.GONE
         b.btnStartWork.text=if(editorOpen)"Сохранить и начать работу" else "Начать работу"
         b.btnStartWork.isEnabled=p==null&&!halted&&!maintenance
         b.btnViewQueue.isEnabled=!editorOpen&&!halted
