@@ -178,12 +178,18 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
         let request = VNDetectBarcodesRequest()
         request.symbologies = [.dataMatrix]
         guard (try? VNImageRequestHandler(data: bytes, orientation: orientation, options: [:]).perform([request])) != nil else { return nil }
-        let codes = (request.results ?? []).map { result in
-            let raw = result.payloadData.flatMap { String(data: $0, encoding: .utf8) }
-            let value = raw.flatMap { GS1.unit($0) == nil ? nil : $0 } ?? result.payloadStringValue
-            return Code(value: value, bounds: result.boundingBox)
-        }.sorted { a, b in
-            a.bounds.midY == b.bounds.midY ? a.bounds.midX < b.bounds.midX : a.bounds.midY > b.bounds.midY
+        let observations: [VNBarcodeObservation] = request.results ?? []
+        var codes: [Code] = []
+        for observation in observations {
+            var value = observation.payloadStringValue
+            if let raw = observation.payloadData, let text = String(data: raw, encoding: .utf8), GS1.unit(text) != nil {
+                value = text
+            }
+            codes.append(Code(value: value, bounds: observation.boundingBox))
+        }
+        codes.sort { a, b in
+            if a.bounds.midY == b.bounds.midY { return a.bounds.midX < b.bounds.midX }
+            return a.bounds.midY > b.bounds.midY
         }
         return Frame(id: id, size: size, codes: codes)
     }
