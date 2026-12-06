@@ -187,15 +187,61 @@ struct QRInput: View {
 }
 
 @MainActor
-final class VoiceFeedback: ObservableObject {
+final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
     private let speech = AVSpeechSynthesizer()
+    private var player: AVAudioPlayer?
+    private var pendingBeeps = 0
+    private static let beep: Data = {
+        let rate = 16_000
+        let soundSamples = 800
+        let totalSamples = 1_440
+        var wave = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { wave.append(contentsOf: $0) }
+        }
+        append(UInt32(36 + 2 * totalSamples))
+        wave.append(contentsOf: "WAVEfmt ".utf8)
+        append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+        append(UInt32(rate)); append(UInt32(2 * rate)); append(UInt16(2)); append(UInt16(16))
+        wave.append(contentsOf: "data".utf8)
+        append(UInt32(2 * totalSamples))
+        for sample in 0..<totalSamples {
+            let edge = max(0, min(1, Double(min(sample, soundSamples - sample)) / 80))
+            let tone = 9_000 * edge * sin(2 * .pi * 1_350 * Double(sample) / Double(rate))
+            append(Int16(tone))
+        }
+        return wave
+    }()
 
-    func say(_ message: String) {
-        guard let voice = AVSpeechSynthesisVoice(language: "ru-RU") else { return }
+    func say(_ message: String, gender: String) {
+        let wanted: AVSpeechSynthesisVoiceGender = gender == "female" ? .female : .male
+        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "ru-RU" }
+        guard let voice = voices.first(where: { $0.gender == wanted }) ?? AVSpeechSynthesisVoice(language: "ru-RU") else { return }
         if speech.isSpeaking { speech.stopSpeaking(at: .immediate) }
         let line = AVSpeechUtterance(string: message)
         line.voice = voice
         speech.speak(line)
+    }
+
+    func acceptedPacks(_ count: Int) {
+        guard count > 0 else { return }
+        pendingBeeps += count
+        if player == nil { playPending() }
+    }
+
+    private func playPending() {
+        player = nil
+        guard pendingBeeps > 0, let tone = try? AVAudioPlayer(data: Self.beep) else { return }
+        tone.numberOfLoops = pendingBeeps - 1
+        pendingBeeps = 0
+        tone.delegate = self
+        player = tone
+        if !tone.play() { player = nil }
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in self?.playPending() }
     }
 }
 
@@ -204,20 +250,33 @@ struct SetCaptureView: View {
     @Environment(\.scenePhase) private var phase
     @EnvironmentObject private var store: SetStore
     @AppStorage("voiceFeedback") private var voiceEnabled = true
-    @StateObject private var voice = VoiceFeedback()
-    let profile: Profile
+    @AppStorage("voiceGender") private var voiceGender = "male"
+    @AppStorage("packBeeps") private var packBeeps = true
+    @StateObject private var feedback = ScanFeedback()
+    private let onSwitch: (Profile) -> Void
+    @State private var profile: Profile
     @State private var collection: SetCollection
+    @State private var sessionID: UUID?
     @State private var used: Set<String> = []
     @State private var live = false
+    @State private var photoMode = false
     @State private var lostMode: Bool?
     @State private var confirmation: String?
     @State private var message: String?
     @State private var cameraUnavailable = false
     @State private var commitFailed = false
     @State private var completed = false
+    @State private var checkedFirstBox = false
+    @State private var profilePrompt: BoxProfilePrompt?
+    @State private var lastRejected: Set<String> = []
+    @State private var redFlash = false
+    @State private var rejectionID = 0
 
-    init(profile: Profile) {
-        self.profile = profile
+    private struct BoxProfilePrompt { let candidates: [Profile]; let codes: [String?] }
+
+    init(profile: Profile, onSwitch: @escaping (Profile) -> Void) {
+        self.onSwitch = onSwitch
+        _profile = State(initialValue: profile)
         _collection = State(initialValue: SetCollection(template: profile.template))
     }
 
@@ -227,10 +286,31 @@ struct SetCaptureView: View {
                 Toggle(live ? "Рабочий режим · \(profile.environmentLabel)" : "Тестовый режим · без записи",
                        isOn: Binding(get: { live }, set: changeMode))
                     .tint(.teal).padding()
-                CodeCamera(types: [.dataMatrix], multiple: true, mark: process, unavailable: {
-                    cameraUnavailable = true
-                    message = $0
-                })
+                Picker("Камера", selection: $photoMode) {
+                    Text("Видео").tag(false)
+                    Text("Серия снимков").tag(true)
+                }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
+                .onChange(of: photoMode) { cameraUnavailable = false; message = nil }
+                Group {
+                    if photoMode {
+                        PhotoSeriesCamera(mark: process, unavailable: cameraError)
+                    } else {
+                        CodeCamera(types: [.dataMatrix], multiple: true, mark: process, unavailable: cameraError)
+                    }
+                }
+                .confirmationDialog("Сменить профиль по коду коробки?", isPresented: Binding(
+                    get: { profilePrompt != nil }, set: { if !$0 { profilePrompt = nil } }
+                ), titleVisibility: .visible, presenting: profilePrompt) { prompt in
+                    ForEach(prompt.candidates.indices, id: \.self) { index in
+                        let candidate = prompt.candidates[index]
+                        Button(prompt.candidates.count == 1 ? "Да, сменить профиль" : "Да, \(candidate.title) · \(candidate.inn)") {
+                            switchProfile(candidate, codes: prompt.codes)
+                        }
+                    }
+                    Button("Нет, оставить профиль", role: .cancel) { profilePrompt = nil }
+                } message: { prompt in
+                    Text(prompt.candidates.count == 1 ? "Подходит «\(prompt.candidates[0].title)», ИНН \(prompt.candidates[0].inn)." : "Выберите профиль для считанной коробки.")
+                }
                 .overlay(alignment: .bottom) {
                     Text("\(collection.children.count)/\(profile.template.total)")
                         .font(.system(size: 76, weight: .heavy, design: .rounded))
@@ -253,7 +333,9 @@ struct SetCaptureView: View {
                     }
                 }
                 .padding().frame(maxWidth: .infinity, alignment: .leading)
-                .background((collection.conflict ? Color.red : completed || collection.complete ? .green : .yellow).opacity(0.24))
+                .foregroundStyle(.black)
+                .background(collection.conflict || redFlash ? Color(red: 1, green: 0.38, blue: 0.38) :
+                    completed || collection.complete ? .green : collection.box != nil ? .yellow : Color(white: 0.90))
             }
             .navigationTitle(profile.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -285,10 +367,16 @@ struct SetCaptureView: View {
             guard !Task.isCancelled, canAutoSave else { return }
             finish()
         }
+        .task(id: rejectionID) {
+            guard redFlash else { return }
+            try? await Task.sleep(for: .milliseconds(450))
+            if !Task.isCancelled { redFlash = false }
+        }
     }
 
     private var canAutoSave: Bool {
-        live && collection.complete && !commitFailed && !cameraUnavailable && confirmation == nil && phase == .active
+        live && collection.complete && !commitFailed && !cameraUnavailable && confirmation == nil &&
+            profilePrompt == nil && phase == .active
     }
 
     private var guidance: String {
@@ -309,20 +397,42 @@ struct SetCaptureView: View {
     }
 
     private func setMode(_ enabled: Bool) {
-        live = enabled
-        used = enabled ? store.usedCodes(in: profile.environment) : []
+        do {
+            sessionID = enabled ? try store.beginSession(profile) : nil
+            live = enabled
+            used = enabled ? store.usedCodes(in: profile.environment) : []
+            checkedFirstBox = false
+        } catch { message = error.localizedDescription }
     }
 
     private func process(_ codes: [String?]) -> [CodeMark] {
-        guard confirmation == nil && !cameraUnavailable && phase == .active else { return codes.map { _ in .waiting } }
+        guard confirmation == nil && profilePrompt == nil && !cameraUnavailable && phase == .active else {
+            return codes.map { _ in .waiting }
+        }
+        if !checkedFirstBox && collection.box == nil {
+            let candidates = FirstBoxProfile.matching(codes, current: profile, profiles: store.profiles.map(\.value))
+            if !candidates.isEmpty {
+                checkedFirstBox = true
+                profilePrompt = BoxProfilePrompt(candidates: candidates, codes: codes)
+                return codes.map { _ in .waiting }
+            }
+        }
         var next = collection
         let marks = next.observe(codes, used: used)
+        let rejected = Set(zip(codes, marks).compactMap { raw, mark in
+            mark == .rejected ? raw.flatMap(GS1.unit) : nil
+        })
+        if !rejected.isSubset(of: lastRejected) { redFlash = true; rejectionID += 1 }
+        lastRejected = rejected
         if next.box != collection.box || next.children != collection.children || next.conflict != collection.conflict {
             if !next.conflict && next.box != nil && collection.box == nil {
-                if voiceEnabled { voice.say("Набор открыт") }
+                checkedFirstBox = true
+                say("Набор открыт")
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 completed = false
             }
+            if packBeeps { feedback.acceptedPacks(next.children.count - collection.children.count) }
+            if !live && !collection.complete && next.complete { say("Набор собран") }
             collection = next
         }
         return marks
@@ -331,12 +441,15 @@ struct SetCaptureView: View {
     private func finish() {
         guard collection.complete, let box = collection.box, phase == .active else { return }
         do {
-            if live { try store.enqueue(collection, profile: profile) }
+            if live {
+                guard let sessionID else { throw SetError("Сначала начните рабочую сессию.") }
+                try store.enqueue(collection, profile: profile, sessionID: sessionID)
+            }
             used.insert(box)
             used.formUnion(collection.children)
             reset()
             completed = true
-            if voiceEnabled { voice.say(live ? "Набор закрыт" : "Тест завершён") }
+            if live { say("Набор закрыт") }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             commitFailed = true
@@ -349,5 +462,26 @@ struct SetCaptureView: View {
         commitFailed = false
         completed = false
         if !cameraUnavailable { message = nil }
+    }
+
+    private func switchProfile(_ next: Profile, codes: [String?]) {
+        profilePrompt = nil
+        do {
+            if let sessionID { try store.changeSession(sessionID, profile: next) }
+            profile = next
+            used = live ? store.usedCodes(in: next.environment) : []
+            reset()
+            onSwitch(next)
+            _ = process(codes)
+        } catch { message = error.localizedDescription }
+    }
+
+    private func cameraError(_ message: String) {
+        cameraUnavailable = true
+        self.message = message
+    }
+
+    private func say(_ text: String) {
+        if voiceEnabled { feedback.say(text, gender: voiceGender) }
     }
 }

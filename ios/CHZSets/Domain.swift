@@ -233,8 +233,11 @@ struct QueueEntry: Codable, Equatable, Identifiable {
     var documentID: String?
     var attempted = false
     var helperPin: String?
+    var sessionID: UUID?
 
     var id: String { job.id }
+    var canRemove: Bool { status == "LOCAL_READY" && !attempted && documentID == nil }
+    var archived: Bool { ["VERIFIED", "CANCELLED_LOCAL"].contains(status) }
     var statusLabel: String {
         switch status {
         case "LOCAL_READY": return attempted ? "Передача ожидает подтверждения" : "Готов к передаче на ПК"
@@ -247,5 +250,42 @@ struct QueueEntry: Codable, Equatable, Identifiable {
         case "BLOCKED", "UNKNOWN", "CHECK_REQUIRED": return "Требуется проверка на ПК"
         default: return status
         }
+    }
+}
+
+struct CollectionSession: Codable, Equatable, Identifiable {
+    var id = UUID()
+    var profile: Profile
+    let started: Date
+}
+
+enum CollectedSetRemoval {
+    static func matching(_ raw: String, in queue: [QueueEntry]) throws -> [QueueEntry] {
+        guard let box = GS1.unit(raw) else { throw SetError("Считайте полный Data Matrix коробки.") }
+        let matches = queue.filter { $0.job.setCode == box }
+        guard !matches.isEmpty else { throw SetError("Этой коробки нет среди готовых наборов.") }
+        return matches
+    }
+
+    static func removing(_ target: QueueEntry, from queue: [QueueEntry]) throws -> [QueueEntry] {
+        guard let index = queue.firstIndex(where: { $0.id == target.id }), queue[index] == target else {
+            throw SetError("Запись изменилась. Считайте коробку ещё раз.")
+        }
+        guard target.canRemove else { throw SetError("Набор уже передан на ПК или его передачу нужно проверить.") }
+        var next = queue
+        next.remove(at: index)
+        return next
+    }
+}
+
+enum FirstBoxProfile {
+    static func matching(_ codes: [String?], current: Profile, profiles: [Profile]) -> [Profile] {
+        let gtins = Set(codes.compactMap { $0.flatMap(GS1.unit).map(GS1.gtin) })
+        guard !gtins.contains(current.template.setGtin) else { return [] }
+        let candidates = profiles.filter { profile in
+            profile != current && gtins.contains(profile.template.setGtin) &&
+                current.template.expected[profile.template.setGtin] == nil && (try? profile.validate()) != nil
+        }
+        return Set(candidates.map(\.template.setGtin)).count == 1 ? candidates : []
     }
 }

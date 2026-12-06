@@ -12,6 +12,7 @@
 		000000000000000000000021 /* Domain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000017; };
 		000000000000000000000022 /* HelperClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000018; };
 		000000000000000000000023 /* LocalStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 000000000000000000000019; };
+		000000000000000000000024 /* PhotoSeriesCamera.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00000000000000000000001A; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -23,11 +24,12 @@
 		000000000000000000000017 /* Domain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Domain.swift; sourceTree = "<group>"; };
 		000000000000000000000018 /* HelperClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HelperClient.swift; sourceTree = "<group>"; };
 		000000000000000000000019 /* LocalStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalStore.swift; sourceTree = "<group>"; };
+		00000000000000000000001A /* PhotoSeriesCamera.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoSeriesCamera.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXGroup section */
 		000000000000000000000004 = {isa = PBXGroup; children = (000000000000000000000005, 000000000000000000000006); sourceTree = "<group>"; };
-		000000000000000000000005 /* CHZSets */ = {isa = PBXGroup; children = (000000000000000000000014, 000000000000000000000015, 000000000000000000000016, 000000000000000000000017, 000000000000000000000018, 000000000000000000000019, 000000000000000000000008); path = CHZSets; sourceTree = "<group>"; };
+		000000000000000000000005 /* CHZSets */ = {isa = PBXGroup; children = (000000000000000000000014, 000000000000000000000015, 000000000000000000000016, 000000000000000000000017, 000000000000000000000018, 000000000000000000000019, 00000000000000000000001A, 000000000000000000000008); path = CHZSets; sourceTree = "<group>"; };
 		000000000000000000000006 /* Products */ = {isa = PBXGroup; children = (000000000000000000000007); name = Products; sourceTree = "<group>"; };
 /* End PBXGroup section */
 
@@ -63,7 +65,7 @@
 /* End PBXProject section */
 
 /* Begin PBXSourcesBuildPhase section */
-		000000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000001E, 00000000000000000000001F, 000000000000000000000020, 000000000000000000000021, 000000000000000000000022, 000000000000000000000023); runOnlyForDeploymentPostprocessing = 0; };
+		000000000000000000000003 /* Sources */ = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (00000000000000000000001E, 00000000000000000000001F, 000000000000000000000020, 000000000000000000000021, 000000000000000000000022, 000000000000000000000023, 000000000000000000000024); runOnlyForDeploymentPostprocessing = 0; };
 /* End PBXSourcesBuildPhase section */
 
 /* Begin XCBuildConfiguration section */
@@ -71,11 +73,11 @@
 		00000000000000000000000C /* Release */ = {isa = XCBuildConfiguration; buildSettings = {SWIFT_COMPILATION_MODE = wholemodule; DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym"; }; name = Release; };
 		00000000000000000000000D /* Debug */ = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CHZSets/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = ru.iccentre.chzsets.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
@@ -86,11 +88,11 @@
 			}; name = Debug; };
 		00000000000000000000000E /* Release */ = {isa = XCBuildConfiguration; buildSettings = {
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 1;
+				CURRENT_PROJECT_VERSION = 2;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = CHZSets/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
-				MARKETING_VERSION = 0.1.0;
+				MARKETING_VERSION = 0.1.1;
 				PRODUCT_BUNDLE_IDENTIFIER = ru.iccentre.chzsets.ios;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;

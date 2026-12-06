@@ -39,6 +39,7 @@ struct ScanDocument: FileDocument {
 
 private struct ProfilesView: View {
     @EnvironmentObject private var store: SetStore
+    @AppStorage("selectedProfileId") private var selectedID = ""
     @State private var editing: SavedProfile?
     @State private var scanning: SavedProfile?
     @State private var removing: SavedProfile?
@@ -47,6 +48,10 @@ private struct ProfilesView: View {
     @State private var document: ScanDocument?
     @State private var notice: String?
 
+    private var selected: SavedProfile? {
+        store.profiles.first { $0.id.uuidString == selectedID } ?? store.profiles.first
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -54,47 +59,58 @@ private struct ProfilesView: View {
                     Section { Text(issue).foregroundStyle(.red) }
                 }
                 if store.profiles.isEmpty {
-                    Section {
-                        Button("Создать профиль") { editing = SavedProfile(value: Profile()) }
-                        Button("Импортировать профили с ТСД") { imports = true }
-                    } footer: {
-                        Text("Для сборки нужны ИНН, GTIN коробки и состав пачек.")
-                    }
+                    Text("Создайте или импортируйте профиль с ИНН, GTIN коробки и составом пачек.")
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(store.profiles) { profile in
-                    Button { start(profile) } label: {
-                        VStack(alignment: .leading, spacing: 5) {
-                            Text(profile.value.title.isEmpty ? "Профиль без имени" : profile.value.title)
-                                .font(.headline).foregroundStyle(.primary)
-                            Text("ИНН \(profile.value.inn) · \(profile.value.environmentLabel)")
-                            Text("Состав · \(profile.value.template.total) пач.")
+                    Button { selectedID = profile.id.uuidString } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 5) {
+                                Text(profile.value.title.isEmpty ? "Профиль без имени" : profile.value.title)
+                                    .font(.headline).foregroundStyle(.primary)
+                                Text("ИНН \(profile.value.inn) · \(profile.value.environmentLabel)")
+                                Text("Состав · \(profile.value.template.total) пач.")
+                            }
+                            .font(.subheadline).foregroundStyle(.secondary)
+                            Spacer()
+                            if profile.id == selected?.id { Image(systemName: "checkmark.circle.fill") }
                         }
-                        .font(.subheadline).foregroundStyle(.secondary)
                         .padding(.vertical, 4)
                     }
-                    .swipeActions {
-                        Button("Удалить", role: .destructive) { removing = profile }
-                        Button("Изменить") { editing = profile }.tint(.teal)
-                    }
-                    .contextMenu {
-                        Button("Изменить профиль") { editing = profile }
-                        Button("Удалить профиль", role: .destructive) { removing = profile }
-                    }
+                    .accessibilityAddTraits(profile.id == selected?.id ? .isSelected : [])
                 }
-            }
-            .navigationTitle("ЧЗ: Наборы")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
+                Section {
+                    if let selected {
+                        Button("Начать работу", systemImage: "viewfinder") { start(selected) }
+                            .disabled(store.storageIssue != nil)
+                    }
                     Menu {
+                        if let selected {
+                            Button("Настроить выбранный профиль", systemImage: "pencil") { editing = selected }
+                            Button("Копировать выбранный профиль", systemImage: "plus.square.on.square") {
+                                editing = store.duplicateDraft(selected)
+                            }
+                            Button(role: .destructive) { removing = selected } label: {
+                                Label("Удалить выбранный профиль", systemImage: "trash")
+                            }
+                        }
                         Button("Новый профиль", systemImage: "plus") { editing = SavedProfile(value: Profile()) }
                         Button("Импорт профилей", systemImage: "square.and.arrow.down") { imports = true }
                         Button("Экспорт профилей", systemImage: "square.and.arrow.up") { export() }
                             .disabled(store.profiles.isEmpty)
-                    } label: { Label("Действия", systemImage: "ellipsis.circle") }
+                    } label: { Label("Управление профилями", systemImage: "ellipsis.circle") }
+                    .disabled(store.storageIssue != nil)
                 }
             }
+            .navigationTitle("ЧЗ: Наборы")
             .sheet(item: $editing) { ProfileEditor(profile: $0) }
-            .fullScreenCover(item: $scanning) { SetCaptureView(profile: $0.value) }
+            .fullScreenCover(item: $scanning) { saved in
+                SetCaptureView(profile: saved.value) { profile in
+                    if let match = store.profiles.first(where: { $0.value == profile }) {
+                        selectedID = match.id.uuidString
+                    }
+                }
+            }
             .fileImporter(isPresented: $imports, allowedContentTypes: [.json]) { result in
                 do {
                     let count = try store.importProfiles(at: result.get())
@@ -135,29 +151,74 @@ private struct ProfilesView: View {
 }
 
 private struct QueueView: View {
+    private enum Scope: String, CaseIterable, Identifiable {
+        case current = "Текущая", all = "Все", history = "История"
+        var id: Self { self }
+    }
+    private enum HistorySelection: Equatable { case session(UUID), legacy }
+
     @EnvironmentObject private var store: SetStore
     @State private var notice: String?
+    @State private var scope = Scope.all
+    @State private var selectedSession: HistorySelection?
     @State private var showArchive = false
     @State private var bulkRunning = false
+    @State private var removing = false
+
+    private var scoped: [QueueEntry] {
+        switch scope {
+        case .all: return store.queue
+        case .current:
+            guard let recent = store.sessions.first else { return [] }
+            return store.queue.filter { $0.sessionID == recent.id }
+        case .history:
+            switch selectedSession {
+            case .session(let id): return store.queue.filter { $0.sessionID == id }
+            case .legacy: return store.queue.filter { $0.sessionID == nil }
+            case nil: return []
+            }
+        }
+    }
 
     private var visible: [QueueEntry] {
-        store.queue.filter { (["VERIFIED", "CANCELLED_LOCAL"].contains($0.status)) == showArchive }
+        scoped.filter { $0.archived == showArchive }
     }
 
     var body: some View {
         NavigationStack {
             List {
-                Picker("Список", selection: $showArchive) {
-                    Text("Текущие").tag(false)
-                    Text("Архив").tag(true)
+                Picker("Сессия", selection: $scope) {
+                    ForEach(Scope.allCases) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
-                if !showArchive {
-                    Button("Передать готовые на ПК") { transferReady() }
-                        .disabled(bulkRunning || store.activeRequest != nil || store.helper == nil ||
-                                  !store.queue.contains { $0.status == "LOCAL_READY" && !$0.attempted })
-                }
-                if visible.isEmpty { Text("В этом списке пока нет наборов.").foregroundStyle(.secondary) }
-                ForEach(visible) { entry in
+                if scope == .history && selectedSession == nil {
+                    let counts = Dictionary(grouping: store.queue, by: \.sessionID).mapValues(\.count)
+                    ForEach(store.sessions) { session in
+                        Button { selectedSession = .session(session.id) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(session.profile.title).font(.headline)
+                                Text(session.started.formatted(date: .abbreviated, time: .shortened) + " · Наборов: \(counts[session.id, default: 0])")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    if let count = counts[nil], count > 0 {
+                        Button("Ранее собранные · \(count)") { selectedSession = .legacy }
+                    }
+                    if store.sessions.isEmpty && counts[nil] == nil { Text("Сохранённых сессий пока нет.") }
+                } else {
+                    if scope == .history { Button("К истории сессий") { selectedSession = nil } }
+                    Picker("Список", selection: $showArchive) {
+                        Text("В работе").tag(false)
+                        Text("Архив").tag(true)
+                    }.pickerStyle(.segmented)
+                    Text("Наборов: \(scoped.count) · в списке: \(visible.count)").font(.subheadline)
+                    if !showArchive {
+                        Button("Передать готовые из списка на ПК") { transferReady() }
+                            .disabled(bulkRunning || store.activeRequest != nil || store.helper == nil ||
+                                      !visible.contains(where: \.canRemove))
+                    }
+                    if visible.isEmpty { Text("В этом списке пока нет наборов.").foregroundStyle(.secondary) }
+                    ForEach(visible) { entry in
                     VStack(alignment: .leading, spacing: 5) {
                         Text(entry.profileTitle).font(.headline)
                         Text(entry.statusLabel).font(.subheadline)
@@ -177,16 +238,25 @@ private struct QueueView: View {
                         }
                     }
                     .padding(.vertical, 5)
+                    }
                 }
             }
             .navigationTitle("Очередь")
+            .toolbar {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Удалить набор", systemImage: "trash") { removing = true }
+                        .disabled(store.queue.isEmpty || store.activeRequest != nil || bulkRunning || store.storageIssue != nil)
+                }
+            }
+            .onChange(of: scope) { selectedSession = nil }
+            .fullScreenCover(isPresented: $removing) { RemoveCollectedSetView() }
             .chzNotice($notice)
         }
     }
 
     private func transferReady() {
         bulkRunning = true
-        let pending = store.queue.filter { $0.status == "LOCAL_READY" && !$0.attempted }.reversed()
+        let pending = visible.filter(\.canRemove).reversed()
         Task {
             defer { bulkRunning = false }
             for entry in pending {
@@ -200,9 +270,76 @@ private struct QueueView: View {
     }
 }
 
+private struct RemoveCollectedSetView: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: SetStore
+    @State private var matches: [QueueEntry] = []
+    @State private var target: QueueEntry?
+    @State private var hint = "Считайте Data Matrix коробки ранее собранного набора."
+    @State private var notice: String?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if matches.isEmpty {
+                    VStack(spacing: 0) {
+                        CodeCamera(types: [.dataMatrix], multiple: false, mark: scan, unavailable: { hint = $0 })
+                        Text(hint).padding().frame(maxWidth: .infinity)
+                    }
+                } else {
+                    List {
+                        ForEach(matches) { entry in
+                            Button { target = entry } label: {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    Text(entry.profileTitle).font(.headline)
+                                    Text(summary(entry)).font(.subheadline)
+                                    Text(entry.statusLabel).font(.footnote).foregroundStyle(.secondary)
+                                }
+                            }.disabled(!entry.canRemove)
+                        }
+                        Button("Считать другую коробку") { matches = [] }
+                    }
+                }
+            }
+            .navigationTitle("Удалить набор")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+            .confirmationDialog("Удалить этот набор?", isPresented: Binding(
+                get: { target != nil }, set: { if !$0 { target = nil } }
+            ), titleVisibility: .visible, presenting: target) { entry in
+                Button("Удалить", role: .destructive) {
+                    do { try store.removeCollectedSet(entry); dismiss() }
+                    catch { notice = error.localizedDescription }
+                }
+                Button("Отмена", role: .cancel) { target = nil }
+            } message: { entry in Text("\(entry.profileTitle)\n\(summary(entry))") }
+            .chzNotice($notice)
+        }
+    }
+
+    private func summary(_ entry: QueueEntry) -> String {
+        let contour = entry.job.environment == "sandbox" ? "Песочница" : "Реальный контур"
+        return "ИНН \(entry.job.inn) · \(contour)\nКод …\(entry.job.setCode.suffix(8)) · \(entry.job.children.count) пач."
+    }
+
+    private func scan(_ codes: [String?]) -> [CodeMark] {
+        guard matches.isEmpty, let raw = codes.compactMap({ $0 }).first else { return codes.map { _ in .waiting } }
+        do {
+            matches = try CollectedSetRemoval.matching(raw, in: store.queue)
+            if matches.count == 1 && matches[0].canRemove { target = matches[0] }
+            return codes.map { _ in .accepted }
+        } catch {
+            hint = error.localizedDescription
+            return codes.map { _ in .rejected }
+        }
+    }
+}
+
 private struct HelperView: View {
     @EnvironmentObject private var store: SetStore
     @AppStorage("voiceFeedback") private var voice = true
+    @AppStorage("voiceGender") private var voiceGender = "male"
+    @AppStorage("packBeeps") private var packBeeps = true
     @State private var scanning = false
     @State private var notice: String?
 
@@ -217,6 +354,11 @@ private struct HelperView: View {
                 }
                 Section("Сканирование") {
                     Toggle("Голосовые подсказки", isOn: $voice)
+                    Picker("Русский голос", selection: $voiceGender) {
+                        Text("Мужской").tag("male")
+                        Text("Женский").tag("female")
+                    }.disabled(!voice)
+                    Toggle("Звук новой пачки", isOn: $packBeeps)
                 }
             }
             .navigationTitle("Помощник")

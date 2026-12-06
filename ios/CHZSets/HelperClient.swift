@@ -146,6 +146,8 @@ struct HelperReply: Decodable {
 
 struct HelperHTTPError: LocalizedError {
     let code: Int
+    let detail: String?
+    var jobMissing: Bool { code == 404 && detail == "Набор с этим UUID ещё не принят на ПК" }
     var errorDescription: String? {
         switch code {
         case 401, 403: return "Помощник отклонил подключение. Сверьте QR на ПК."
@@ -226,7 +228,11 @@ final class HelperClient {
         guard let http = response as? HTTPURLResponse, data.count <= 2 * 1024 * 1024 else {
             throw SetError("Помощник вернул некорректный ответ.")
         }
-        guard (200..<300).contains(http.statusCode) else { throw HelperHTTPError(code: http.statusCode) }
+        guard (200..<300).contains(http.statusCode) else {
+            struct Failure: Decodable { let error: String }
+            let failure = try? JSONDecoder().decode(Failure.self, from: data)
+            throw HelperHTTPError(code: http.statusCode, detail: failure?.error)
+        }
         return data
     }
 }

@@ -9,6 +9,7 @@ struct SavedProfile: Codable, Equatable, Identifiable {
 private struct LocalState: Codable {
     var profiles: [SavedProfile] = []
     var queue: [QueueEntry] = []
+    var sessions: [CollectionSession]?
 }
 
 @MainActor
@@ -20,6 +21,7 @@ final class SetStore: ObservableObject {
 
     var profiles: [SavedProfile] { state.profiles }
     var queue: [QueueEntry] { state.queue }
+    var sessions: [CollectionSession] { state.sessions ?? [] }
     private let file: URL
 
     init() {
@@ -66,6 +68,20 @@ final class SetStore: ObservableObject {
         var next = state
         next.profiles.removeAll { $0.id == profile.id }
         try commit(next)
+    }
+
+    func duplicateDraft(_ original: SavedProfile) -> SavedProfile {
+        var profile = original.value
+        let base = String(profile.title.prefix(100)) + " (копия"
+        let names = Set(profiles.map(\.value.title))
+        var index = 1
+        var title = base + ")"
+        while names.contains(title) {
+            index += 1
+            title = "\(base) \(index))"
+        }
+        profile.title = title
+        return SavedProfile(value: profile)
     }
 
     func importProfiles(at url: URL) throws -> Int {
@@ -116,9 +132,41 @@ final class SetStore: ObservableObject {
         return used
     }
 
-    func enqueue(_ collection: SetCollection, profile: Profile) throws {
+    func beginSession(_ profile: Profile) throws -> UUID {
+        try profile.validate()
+        let session = CollectionSession(profile: profile, started: Date())
+        var next = state
+        next.sessions = [session] + sessions
+        try commit(next)
+        return session.id
+    }
+
+    func changeSession(_ id: UUID, profile: Profile) throws {
+        try profile.validate()
+        var updated = sessions
+        guard let index = updated.firstIndex(where: { $0.id == id }),
+              !queue.contains(where: { $0.sessionID == id }) else {
+            throw SetError("В этой сессии уже собраны наборы.")
+        }
+        updated[index].profile = profile
+        var next = state
+        next.sessions = updated
+        try commit(next)
+    }
+
+    func removeCollectedSet(_ entry: QueueEntry) throws {
+        guard activeRequest == nil else { throw SetError("Дождитесь ответа помощника.") }
+        var next = state
+        next.queue = try CollectedSetRemoval.removing(entry, from: queue)
+        try commit(next)
+    }
+
+    func enqueue(_ collection: SetCollection, profile: Profile, sessionID: UUID) throws {
         guard collection.complete, collection.template == profile.template, let box = collection.box else {
             throw SetError("Набор ещё не собран.")
+        }
+        guard sessions.contains(where: { $0.id == sessionID && $0.profile == profile }) else {
+            throw SetError("Не удалось найти рабочую сессию.")
         }
         let used = usedCodes(in: profile.environment)
         guard !used.contains(box), used.isDisjoint(with: collection.children) else {
@@ -127,7 +175,7 @@ final class SetStore: ObservableObject {
         let job = SetJob(environment: profile.environment, inn: profile.inn, pg: profile.pg,
                          template: profile.template, setCode: box, children: collection.children)
         var next = state
-        next.queue.insert(QueueEntry(job: job, profileTitle: profile.title, created: Date()), at: 0)
+        next.queue.insert(QueueEntry(job: job, profileTitle: profile.title, created: Date(), sessionID: sessionID), at: 0)
         try commit(next)
     }
 
@@ -161,7 +209,7 @@ final class SetStore: ObservableObject {
         } else {
             do {
                 reply = try await client.status(item.job)
-            } catch let error as HelperHTTPError where error.code == 404 && item.status == "LOCAL_READY" {
+            } catch let error as HelperHTTPError where error.jobMissing && item.status == "LOCAL_READY" {
                 item.attempted = false
                 try replace(item)
                 throw SetError("В очереди этого ПК набора нет. Его можно передать ещё раз.")

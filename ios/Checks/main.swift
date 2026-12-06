@@ -49,6 +49,41 @@ precondition((try? external.validate()) == nil)
 
 let job = SetJob(environment: profile.environment, inn: profile.inn, pg: profile.pg, template: template,
                  setCode: box, children: [pack])
+let otherGTIN = "04607010740030"
+var otherProfile = profile
+otherProfile.title = "Другой профиль"
+otherProfile.template.setGtin = otherGTIN
+let otherProfileBox = "01\(otherGTIN)21BOX0000000003"
+precondition(FirstBoxProfile.matching([pack, otherProfileBox], current: profile, profiles: [profile, otherProfile]) == [otherProfile])
+precondition(FirstBoxProfile.matching([box, otherProfileBox], current: profile, profiles: [profile, otherProfile]).isEmpty)
+var packAsBox = otherProfile
+packAsBox.template = SetTemplate(setGtin: packGTIN, expected: [otherGTIN: 1])
+precondition(FirstBoxProfile.matching([pack], current: profile, profiles: [packAsBox]).isEmpty)
+
+let session = UUID()
+let anotherSession = UUID()
+let entry = QueueEntry(job: job, profileTitle: profile.title, created: Date(), sessionID: session)
+let neighborJob = SetJob(environment: profile.environment, inn: profile.inn, pg: profile.pg, template: template,
+                         setCode: anotherBox, children: [anotherPack])
+let neighbor = QueueEntry(job: neighborJob, profileTitle: profile.title, created: Date(), sessionID: anotherSession)
+let oldEntry = QueueEntry(job: neighborJob, profileTitle: profile.title, created: Date())
+let oldJSON = try JSONEncoder().encode(oldEntry)
+let restored = try JSONDecoder().decode(QueueEntry.self, from: oldJSON)
+precondition(restored == oldEntry && restored.sessionID == nil)
+let queue = [entry, neighbor]
+let matching = try CollectedSetRemoval.matching("]d2" + box + "\u{1d}93SYNTHETIC", in: queue)
+precondition(matching == [entry])
+precondition((try? CollectedSetRemoval.matching(pack, in: queue)) == nil)
+let smaller = try CollectedSetRemoval.removing(entry, from: queue)
+precondition(smaller.count == queue.count - 1 && smaller == [neighbor])
+precondition(smaller.filter { $0.sessionID == session }.count == queue.filter { $0.sessionID == session }.count - 1)
+var attempted = entry
+attempted.attempted = true
+precondition((try? CollectedSetRemoval.removing(attempted, from: [attempted, neighbor])) == nil)
+precondition((try? CollectedSetRemoval.removing(entry, from: [attempted, neighbor])) == nil)
+var transmitted = entry
+transmitted.status = "WAITING_SIGNATURE"
+precondition((try? CollectedSetRemoval.removing(transmitted, from: [transmitted])) == nil)
 var response = try JSONSerialization.jsonObject(with: JSONEncoder().encode(job)) as! [String: Any]
 response["status"] = "WAITING_SIGNATURE"
 response["detail"] = "Набор принят на ПК"
@@ -58,13 +93,19 @@ precondition(reply.matches(job))
 response["children"] = [anotherPack]
 let mismatch = try JSONDecoder().decode(HelperReply.self, from: JSONSerialization.data(withJSONObject: response))
 precondition(!mismatch.matches(job))
-print("GS1, collection, profile interchange, helper QR and queue response checks passed.")
+print("GS1, profile switching, collection, local deletion, session totals and helper checks passed.")
 
 if CommandLine.arguments.count == 2 {
     let qrFile = URL(fileURLWithPath: CommandLine.arguments[1])
     let fixture = try HelperConfig.readQR(String(contentsOf: qrFile, encoding: .utf8))
     let client = try HelperClient(fixture)
     try await client.ping()
+    do {
+        _ = try await client.status(neighborJob)
+        preconditionFailure("The helper found an unknown set")
+    } catch let error as HelperHTTPError {
+        precondition(error.jobMissing)
+    }
     let accepted = try await client.upload(job)
     precondition(accepted.status == "WAITING_SIGNATURE")
     let stored = try await client.status(job)
