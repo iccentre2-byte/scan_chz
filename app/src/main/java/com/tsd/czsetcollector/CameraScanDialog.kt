@@ -18,6 +18,7 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.TorchState
 import androidx.camera.core.UseCaseGroup
+import androidx.camera.core.ZoomState
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -32,6 +33,8 @@ import androidx.lifecycle.Observer
 import com.tsd.czsetcollector.databinding.ActivityCameraScanBinding
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 @OptIn(markerClass = [TransformExperimental::class])
 internal class CameraScanDialog(
@@ -57,6 +60,10 @@ internal class CameraScanDialog(
     private val torchObserver = Observer<Int> { state ->
         binding.torch.text = if (state == TorchState.ON) "Фонарь вкл." else "Фонарь"
     }
+    private val zoomObserver = Observer<ZoomState> { state ->
+        binding.cameraZoom.text = String.format(Locale.ROOT, "%.1f×", state.zoomRatio)
+        binding.cameraZoom.isEnabled = cameraError == null && state.maxZoomRatio > state.minZoomRatio
+    }
     private var previousCodes = emptySet<String>()
     private var live = savedState?.getBoolean("live") ?: false
     private var collection = newCollection()
@@ -65,6 +72,14 @@ internal class CameraScanDialog(
     private var setSaved = false
     private var closed = false
     private var lastFrameTime = 0L
+    private var previousTarget: CameraDetection? = null
+    private var focusedTarget: CameraDetection? = null
+    private var lastTargetTime = 0L
+    private var lastFocusTime = 0L
+    private var lastZoomTime = 0L
+    private var manualFocusUntil = 0L
+    private var manualZoom = false
+    private var autoZoomed = false
     @Volatile private var scanGeneration = 0
     private val autoSave = Runnable {
         autoSavePending = false
@@ -177,18 +192,18 @@ internal class CameraScanDialog(
         binding.torch.setOnClickListener { bound.cameraControl.enableTorch(bound.cameraInfo.torchState.value != TorchState.ON) }
 
         val zoomState = bound.cameraInfo.zoomState
-        val changeZoom = { zoom: Float ->
+        zoomState.observe(activity, zoomObserver)
+        val changeManualZoom = { zoom: Float ->
             zoomState.value?.let { state ->
+                manualZoom = true
                 val ratio = zoom.coerceIn(state.minZoomRatio, state.maxZoomRatio)
-                binding.cameraZoom.text = String.format(Locale.ROOT, "%.1f×", ratio)
                 bound.cameraControl.setZoomRatio(ratio)
             }
         }
-        binding.cameraZoom.isEnabled = true
-        binding.cameraZoom.setOnClickListener { changeZoom(if ((zoomState.value?.zoomRatio ?: 1f) < 1.5f) 2f else 1f) }
+        binding.cameraZoom.setOnClickListener { changeManualZoom(if ((zoomState.value?.zoomRatio ?: 1f) < 1.5f) 2f else 1f) }
         val pinch = ScaleGestureDetector(activity, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                changeZoom((zoomState.value?.zoomRatio ?: 1f) * detector.scaleFactor)
+                changeManualZoom((zoomState.value?.zoomRatio ?: 1f) * detector.scaleFactor)
                 return true
             }
         })
@@ -198,12 +213,63 @@ internal class CameraScanDialog(
             if (event.pointerCount > 1) pinched = true
             pinch.onTouchEvent(event)
             if (event.actionMasked == MotionEvent.ACTION_UP && !pinched) {
-                val point = binding.preview.meteringPointFactory.createPoint(event.x, event.y)
-                val focus = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE).build()
-                if (bound.cameraInfo.isFocusMeteringSupported(focus)) bound.cameraControl.startFocusAndMetering(focus)
+                manualFocusUntil = SystemClock.elapsedRealtime() + 2_000
+                focusAt(bound, event.x, event.y)
                 view.performClick()
             }
             true
+        }
+    }
+
+    private fun focusAt(bound: Camera, x: Float, y: Float) {
+        val point = binding.preview.meteringPointFactory.createPoint(x, y, .16f)
+        val focus = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE)
+            .setAutoCancelDuration(2, TimeUnit.SECONDS).build()
+        if (bound.cameraInfo.isFocusMeteringSupported(focus)) bound.cameraControl.startFocusAndMetering(focus)
+    }
+
+    private fun aimAtUnreadCode(visible: List<CameraDetection>) {
+        val bound = camera ?: return
+        val width = binding.preview.width.toFloat()
+        val height = binding.preview.height.toFloat()
+        val now = SystemClock.elapsedRealtime()
+        if (now < manualFocusUntil) return
+        val unread = if (collection.isComplete || collection.boxConflict) emptyList()
+            else visible.filter { it.decodedKey == null }
+        val target = unread.minByOrNull { abs(it.centerX / width - .5f) + abs(it.centerY / height - .5f) }
+        val zoom = bound.cameraInfo.zoomState.value
+        if (target == null) {
+            previousTarget = null
+            if (autoZoomed && !manualZoom && zoom != null && now - lastTargetTime >= 850) {
+                autoZoomed = false
+                lastZoomTime = now
+                focusedTarget = null
+                bound.cameraControl.setZoomRatio(1f.coerceIn(zoom.minZoomRatio, zoom.maxZoomRatio))
+            }
+            return
+        }
+
+        lastTargetTime = now
+        fun near(other: CameraDetection?) = other != null &&
+            abs(target.centerX - other.centerX) < width * .07f &&
+            abs(target.centerY - other.centerY) < height * .07f
+        val stable = near(previousTarget)
+        previousTarget = target
+        if (stable && unread.size == 1 && !manualZoom && zoom != null && now - lastZoomTime >= 650) {
+            val ratio = cameraZoomForCode(visible, target.span, width, height, zoom.zoomRatio, zoom.maxZoomRatio)
+            if (ratio != null) {
+                autoZoomed = true
+                lastZoomTime = now
+                focusedTarget = null
+                bound.cameraControl.setZoomRatio(ratio)
+                return
+            }
+        }
+        if (now - lastZoomTime < 350 || now - lastFocusTime < 650) return
+        if (!near(focusedTarget) || now - lastFocusTime >= 2_500) {
+            lastFocusTime = now
+            focusedTarget = target
+            focusAt(bound, target.centerX, target.centerY)
         }
     }
 
@@ -236,6 +302,7 @@ internal class CameraScanDialog(
         val wasComplete = collection.isComplete
         val states = collection.observe(visible.map { it.decodedKey })
         binding.codeOverlay.update(visible.mapIndexed { i, detection -> detection.copy(state = states[i]) })
+        aimAtUnreadCode(visible)
         if (!wasOpen && collection.box != null && !collection.boxConflict) onOpened()
         if (!collection.isComplete) binding.root.removeCallbacks(autoSave)
         if ((!wasComplete || !autoSavePending) && collection.isComplete) scheduleSave()
@@ -326,6 +393,7 @@ internal class CameraScanDialog(
         scanGeneration++
         binding.root.removeCallbacks(autoSave)
         camera?.cameraInfo?.torchState?.removeObserver(torchObserver)
+        camera?.cameraInfo?.zoomState?.removeObserver(zoomObserver)
         analysis?.clearAnalyzer()
         val useCases = listOfNotNull(preview, analysis).toTypedArray()
         if (useCases.isNotEmpty()) provider?.unbind(*useCases)
