@@ -6,6 +6,7 @@ import android.media.ToneGenerator
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.speech.tts.TextToSpeech
 import android.speech.tts.Voice
 import java.util.Locale
@@ -28,9 +29,21 @@ internal class ScanFeedback(
     private var original: Voice? = null
     private var female: Voice? = null
     private var checking = false
+    private var pendingCameraBeeps = 0
+    private var nextCameraBeepAt = 0L
+    private val cameraBeep = object : Runnable {
+        override fun run() {
+            if (!active || !soundEnabled || pendingCameraBeeps == 0) return
+            pendingCameraBeeps--
+            runCatching { tones?.startTone(ToneGenerator.TONE_PROP_BEEP, 65) }
+            nextCameraBeepAt = SystemClock.uptimeMillis() + 105
+            if (pendingCameraBeeps > 0) handler.postAtTime(this, nextCameraBeepAt)
+        }
+    }
 
     fun configure(sound: Boolean, voice: Boolean, selected: ScanVoice) {
         if (sound != soundEnabled) {
+            clearCameraBeeps()
             soundEnabled = sound
             releaseTone()
             if (active) startToneGenerator()
@@ -89,7 +102,22 @@ internal class ScanFeedback(
 
     fun play(signal: ScanSignal) = playSignal(signal, TextToSpeech.QUEUE_FLUSH)
 
-    fun playCamera(signal: ScanSignal) = playSignal(signal, TextToSpeech.QUEUE_ADD)
+    fun playCamera(signal: ScanSignal) {
+        if (voiceEnabled && signal != ScanSignal.DUPLICATE) speak(choice, signal.spoken, TextToSpeech.QUEUE_ADD)
+    }
+
+    fun playCameraPacks(count: Int) {
+        if (!active || !soundEnabled || count <= 0) return
+        val wasIdle = pendingCameraBeeps == 0
+        pendingCameraBeeps += count
+        if (wasIdle) handler.postAtTime(cameraBeep, maxOf(SystemClock.uptimeMillis(), nextCameraBeepAt))
+    }
+
+    fun clearCameraBeeps() {
+        handler.removeCallbacks(cameraBeep)
+        pendingCameraBeeps = 0
+        nextCameraBeepAt = 0
+    }
 
     private fun playSignal(signal: ScanSignal, queueMode: Int) {
         when (signal) {
@@ -138,6 +166,7 @@ internal class ScanFeedback(
         active = false
         generation++
         checking = false
+        clearCameraBeeps()
         handler.removeCallbacksAndMessages(null)
         stopSpeech()
         runCatching { speech?.shutdown() }

@@ -7,9 +7,11 @@ internal class CameraFrameDecoder {
     private val reader = NativeDataMatrix
     private var regionIndex = 0
 
-    fun read(frame: MatrixFrame, still: Boolean = false): List<CameraDetection> {
+    fun read(frame: MatrixFrame, still: Boolean = false,
+             onFullFrame: ((List<CameraDetection>) -> Unit)? = null): List<CameraDetection> {
         val full = frame.crop
         val detections = reader.read(frame, full, detail = false).toMutableList()
+        onFullFrame?.invoke(detections)
         if (full.width() < 320 || full.height() < 320) return detections
         if (still) {
             detections.indices.filter { detections[it].decodedKey == null }.take(3).forEach { index ->
