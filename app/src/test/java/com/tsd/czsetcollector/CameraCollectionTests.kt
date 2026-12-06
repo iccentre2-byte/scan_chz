@@ -1,0 +1,64 @@
+package com.tsd.czsetcollector
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class CameraCollectionTests {
+    private val boxGtin = "04607010740016"
+    private val packGtin = "04607010740023"
+    private val box = code(boxGtin, 1)
+    private val pack = code(packGtin, 2)
+    private val extra = code(packGtin, 3)
+    private fun code(gtin: String, serial: Int) = "01${gtin}21${serial.toString().padStart(13, '0')}"
+
+    @Test fun oneFrameAcceptsBoxAndPacksAndMarksOnlySurplusPacksRed() {
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 1)), null, emptyList())
+        val states = collection.observe(listOf(pack + "\u001d93abc", box, extra, null))
+        assertEquals(listOf(CameraCodeState.READ, CameraCodeState.READ, CameraCodeState.REJECTED, CameraCodeState.UNREAD), states)
+        assertEquals(1, collection.count)
+        assertEquals(listOf(box, pack), collection.completeCodes())
+        assertEquals(listOf(CameraCodeState.REJECTED, CameraCodeState.READ), collection.observe(listOf(extra, pack)))
+    }
+
+    @Test fun readsAcrossFramesWithoutCountingTheSameSerialTwice() {
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 2)), null, emptyList())
+        collection.observe(listOf(pack))
+        assertEquals(0, collection.count)
+        collection.observe(listOf(box, pack, pack))
+        assertEquals(1, collection.count)
+        assertNull(collection.completeCodes())
+        assertEquals(1, collection.rejectedInFrame)
+        collection.observe(listOf(extra, pack))
+        assertEquals(listOf(box, pack, extra), collection.completeCodes())
+    }
+
+    @Test fun anotherBoxPreventsSavingAndResetKeepsPreviouslySavedPacks() {
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 2)), box, listOf(pack))
+        collection.observe(listOf(extra, code(boxGtin, 4)))
+        assertTrue(collection.boxConflict)
+        assertNull(collection.completeCodes())
+        assertEquals(1, collection.count)
+        collection.reset()
+        collection.observe(listOf(extra))
+        assertEquals(listOf(extra), collection.completeCodes())
+    }
+
+    @Test fun completeBatchProducesOneJobAndLeavesExistingQueueUntouchedOnFailure() {
+        val profile = OrganizationProfile("7707083893", template = Template(boxGtin, mapOf(packGtin to 1)))
+        val before = SessionAccounting.begin(Snapshot(), profile, 1700000000000L)
+        val result = CollectionScan.completeCameraBatch(before, profile, listOf(box, pack))
+        assertEquals(listOf(pack), result.snapshot.jobs.single().children)
+        assertTrue(SessionAccounting.belongs(result.snapshot, result.snapshot.jobs.single(), SessionAccounting.active(before)!!.id))
+        assertTrue(before.jobs.isEmpty())
+        assertNull(before.current)
+
+        try {
+            CollectionScan.completeCameraBatch(result.snapshot, profile, listOf(code(boxGtin, 5), pack))
+            fail("Duplicate pack was accepted")
+        } catch (exception: IllegalArgumentException) {
+            assertTrue(exception.message.orEmpty().contains("Дубль"))
+        }
+        assertNull(result.snapshot.current)
+        assertEquals(box, result.snapshot.jobs.single().setCode)
+    }
+}

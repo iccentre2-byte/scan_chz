@@ -1,6 +1,7 @@
 package com.tsd.czsetcollector
 
 import android.content.*
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
@@ -67,6 +68,9 @@ class MainActivity:AppCompatActivity() {
     private var historyOptions=emptyList<SessionOption>()
     private var keyboardSuppressed=false
     private var activeToast:Toast?=null
+    private val cameraScan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        if (result.resultCode == RESULT_OK) result.data?.let(::saveCameraBatch)
+    }
     private val receiveBluetoothFile=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         if(uri!=null)attempt{
             check(canReceiveBluetoothFile()){"Сначала завершите рабочую сессию и закройте редактор"}
@@ -288,6 +292,19 @@ class MainActivity:AppCompatActivity() {
         }}
         b.btnBackProfiles.setOnClickListener {requestProfilePage()}
         b.btnFlow.setOnClickListener {if(work.streaming)pauseFlow() else attempt{startFlow()}}
+        b.btnCameraScan.visibility = if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) View.VISIBLE else View.GONE
+        b.btnCameraScan.setOnClickListener {
+            if (!canReceive()) return@setOnClickListener
+            val profile = checkNotNull(work.profile)
+            if (profile.template.setGtin in profile.template.expected) {
+                toast("GTIN коробки и пачек совпадают. Используйте поочерёдное сканирование.")
+                return@setOnClickListener
+            }
+            pauseFlow()
+            clearScanInput()
+            hideKeyboard()
+            cameraScan.launch(CameraScanActivity.launchIntent(this, profile.template, snapshot))
+        }
         b.btnDeleteProfile.setOnClickListener {
             if(work.profile!=null || snapshot.current!=null || halted || editorOpen)return@setOnClickListener
             if(profiles.size<=1){toast("Единственный профиль не удаляется");return@setOnClickListener}
@@ -453,6 +470,27 @@ class MainActivity:AppCompatActivity() {
         return true
     }
     private fun showScanResult(message:String,error:Boolean=false,signal:ScanSignal?=null){scanResult=message;scanResultError=error;lastScanSignal=signal;render()}
+
+    private fun saveCameraBatch(data: Intent) {
+        val profile = work.profile ?: return
+        if (halted || maintenance || pairMode || dialogDepth > 0) return
+        val codes = data.getStringArrayListExtra(CameraScanActivity.CODES) ?: return
+        try {
+            check(data.getStringExtra(CameraScanActivity.SESSION) == SessionAccounting.active(snapshot)?.id &&
+                data.getStringExtra(CameraScanActivity.CURRENT) == snapshot.current?.id) {
+                "Рабочий набор изменился. Откройте камеру заново."
+            }
+            val result = CollectionScan.completeCameraBatch(snapshot, profile, codes)
+            if (!persist(result.snapshot)) return
+            snapshot = result.snapshot
+            workScreen.savedCompletion(snapshot)
+            showScanResult(result.message, signal = ScanSignal.COMPLETED)
+            log(result.message)
+            b.root.post { scanFeedback?.play(ScanSignal.COMPLETED) }
+        } catch (e: Exception) {
+            showScanResult(e.message ?: "Не удалось сохранить набор, считанный камерой.", error = true)
+        }
+    }
     private fun savedScanVoice() = if(prefs.getString("scan_voice_type",null)==ScanVoice.FEMALE.name) ScanVoice.FEMALE else ScanVoice.ORIGINAL
 
     private fun canReceiveBluetoothFile() = work.profile==null && !halted && !maintenance && !editorOpen && !networkBusy
@@ -679,6 +717,7 @@ class MainActivity:AppCompatActivity() {
         b.btnFlow.text=if(work.streaming)"ПАУЗА потока" else "СТАРТ потока"
         b.btnFlow.isEnabled=p!=null&&sessionReady&&!halted&&!maintenance&&!pairMode&&dialogDepth==0
         b.btnScan.isEnabled=p!=null&&sessionReady&&!halted&&!maintenance&&!pairMode&&dialogDepth==0
+        b.btnCameraScan.isEnabled = b.btnScan.isEnabled
         b.tvFlowState.text=when {work.streaming->"ПОТОК: подносите коды по очереди. После пачек — код следующего набора."; p!=null->"Поток на паузе. Нажмите СТАРТ один раз для всей серии наборов.";else->""}
         b.btnResetCurrentSet.isEnabled=j!=null&&!halted&&!maintenance
         b.root.keepScreenOn=work.streaming

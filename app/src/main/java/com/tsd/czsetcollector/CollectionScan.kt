@@ -24,11 +24,52 @@ class ScanEchoGuard {
 object CollectionScan {
     fun accept(before:Snapshot,profile:OrganizationProfile,code:String,save:(Snapshot)->Boolean):CollectionResult? {
         require(Codes.normalize(code)==code){"Некорректный код маркировки"}
-        val current=before.current
-        require(current==null || WorkSession.matches(profile,current)){"Состав незавершённого набора не соответствует рабочему профилю"}
         val used=before.jobs.firstOrNull {
             it.status!="CANCELLED_LOCAL" && it.environment==profile.environment && (it.setCode==code || code in it.children)
         }
+        return accept(before, profile, code, used, save)
+    }
+
+    fun completeCameraBatch(before: Snapshot, profile: OrganizationProfile, codes: List<String>): CollectionResult {
+        val current = before.current
+        val remaining = profile.template.expected.values.sum() - (current?.children?.size ?: 0)
+        val expected = remaining + if (current == null) 1 else 0
+        val requested = codes.toSet()
+        require(remaining > 0 && codes.size == expected && requested.size == expected) {
+            "Сканируйте коробку и все оставшиеся пачки одного набора."
+        }
+        val used = mutableMapOf<String, Job>()
+        for (job in before.jobs) {
+            if (job.status == "CANCELLED_LOCAL" || job.environment != profile.environment) continue
+            if (job.setCode in requested) used.putIfAbsent(job.setCode, job)
+            for (child in job.children) {
+                if (child in requested) used.putIfAbsent(child, job)
+            }
+        }
+        var staged = before
+        var result: CollectionResult? = null
+        for (code in codes) {
+            require(Codes.normalize(code) == code) { "Некорректный код маркировки" }
+            val step = checkNotNull(accept(staged, profile, code, used[code]) { true })
+            require(step.signal != ScanSignal.DUPLICATE) { step.message }
+            staged = step.snapshot
+            result = step
+        }
+        require(result?.signal == ScanSignal.COMPLETED && staged.jobs.size == before.jobs.size + 1) {
+            "Проверьте количество пачек каждого вида."
+        }
+        return checkNotNull(result)
+    }
+
+    private fun accept(
+        before: Snapshot,
+        profile: OrganizationProfile,
+        code: String,
+        used: Job?,
+        save: (Snapshot) -> Boolean,
+    ): CollectionResult? {
+        val current=before.current
+        require(current==null || WorkSession.matches(profile,current)){"Состав незавершённого набора не соответствует рабочему профилю"}
         val duplicate=when {
             used?.setCode==code -> "Дубль: этот набор уже собран. Повторно не добавлен."
             used!=null -> "Дубль: эта пачка уже в собранном наборе. Повторно не добавлена."
