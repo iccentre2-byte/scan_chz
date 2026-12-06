@@ -1,7 +1,7 @@
 CameraX 1.4.1 — The Android Open Source Project
 https://developer.android.com/jetpack/androidx/releases/camera
 
-ZXing-C++ 2.3.0 — ZXing authors and contributors; Android wrapper by Axel Waggershauser
-https://github.com/zxing-cpp/zxing-cpp/tree/v2.3.0
+ZXing-C++ 3.2.1 — ZXing authors and contributors
+https://github.com/zxing-cpp/zxing-cpp/tree/v3.2.1
 
 Both components are distributed under the Apache License, Version 2.0. See Apache-2.0.txt.
