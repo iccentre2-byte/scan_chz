@@ -81,6 +81,9 @@ var attempted = entry
 attempted.attempted = true
 precondition((try? CollectedSetRemoval.removing(attempted, from: [attempted, neighbor])) == nil)
 precondition((try? CollectedSetRemoval.removing(entry, from: [attempted, neighbor])) == nil)
+var legacyAttempt = entry
+legacyAttempt.helperPin = config.pin
+precondition((try? CollectedSetRemoval.removing(legacyAttempt, from: [legacyAttempt])) == nil)
 var transmitted = entry
 transmitted.status = "WAITING_SIGNATURE"
 precondition((try? CollectedSetRemoval.removing(transmitted, from: [transmitted])) == nil)

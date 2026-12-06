@@ -236,11 +236,11 @@ struct QueueEntry: Codable, Equatable, Identifiable {
     var sessionID: UUID?
 
     var id: String { job.id }
-    var canRemove: Bool { status == "LOCAL_READY" && !attempted && documentID == nil }
+    var canRemove: Bool { status == "LOCAL_READY" && !attempted && helperPin == nil && documentID == nil }
     var archived: Bool { ["VERIFIED", "CANCELLED_LOCAL"].contains(status) }
     var statusLabel: String {
         switch status {
-        case "LOCAL_READY": return attempted ? "Передача ожидает подтверждения" : "Готов к передаче на ПК"
+        case "LOCAL_READY": return canRemove ? "Готов к передаче на ПК" : "Передача ожидает подтверждения"
         case "WAITING_SIGNATURE": return "На ПК · ожидает подписи"
         case "SUBMITTING": return "ПК отправляет в ЧЗ"
         case "SUBMITTED", "PROCESSING": return "Обрабатывается в ЧЗ"

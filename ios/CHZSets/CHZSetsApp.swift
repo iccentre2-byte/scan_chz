@@ -227,7 +227,7 @@ private struct QueueView: View {
                         if let id = entry.documentID { Text("Документ \(id)").font(.caption).textSelection(.enabled) }
                         if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(.secondary) }
                         if !showArchive {
-                            Button(entry.status == "LOCAL_READY" && !entry.attempted ? "Передать на ПК" : "Обновить статус") {
+                            Button(entry.canRemove ? "Передать на ПК" : "Обновить статус") {
                                 Task {
                                     do { try await store.sync(entry.id) }
                                     catch { notice = error.localizedDescription }

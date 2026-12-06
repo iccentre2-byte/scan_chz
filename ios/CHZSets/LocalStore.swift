@@ -200,7 +200,7 @@ final class SetStore: ObservableObject {
 
         let client = try HelperClient(helper)
         let reply: HelperReply
-        if item.status == "LOCAL_READY", !item.attempted {
+        if item.canRemove {
             // Record the attempt on disk before transmitting. Restarting the app preserves the UUID.
             item.attempted = true
             item.helperPin = helper.pin.lowercased()
@@ -211,6 +211,7 @@ final class SetStore: ObservableObject {
                 reply = try await client.status(item.job)
             } catch let error as HelperHTTPError where error.jobMissing && item.status == "LOCAL_READY" {
                 item.attempted = false
+                item.helperPin = nil
                 try replace(item)
                 throw SetError("В очереди этого ПК набора нет. Его можно передать ещё раз.")
             }
