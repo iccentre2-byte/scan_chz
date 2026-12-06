@@ -499,10 +499,16 @@ class MainActivity:AppCompatActivity() {
         clearScanInput()
         hideKeyboard()
         cameraDialog = CameraScanDialog(this, plan, savedState,
+            reservedCodes = { CollectionScan.reservedCodes(snapshot, plan.environment) },
             onOpened = { scanFeedback?.playCamera(ScanSignal.OPENED) },
+            onPacksAccepted = { count -> scanFeedback?.playCameraPacks(count) },
             onTestAssembled = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
             onSave = ::saveCameraBatch,
-            onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
+            onDismiss = {
+                scanFeedback?.clearCameraBeeps()
+                cameraDialog = null
+                if (!isDestroyed && !isFinishing) render()
+            },
         ).also { it.show() }
     }
 

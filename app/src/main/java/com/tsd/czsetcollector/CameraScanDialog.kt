@@ -44,7 +44,9 @@ internal class CameraScanDialog(
     private val activity: AppCompatActivity,
     private var session: CameraSession,
     savedState: Bundle?,
+    private val reservedCodes: () -> Set<String>,
     private val onOpened: () -> Unit,
+    private val onPacksAccepted: (Int) -> Unit,
     private val onTestAssembled: () -> Unit,
     private val onSave: (CameraSession, List<String>) -> Result<CameraSession?>,
     private val onDismiss: () -> Unit,
@@ -89,6 +91,8 @@ internal class CameraScanDialog(
     private var manualFocusUntil = 0L
     private var manualZoom = false
     private var autoZoomed = false
+    private var searchingSince = 0L
+    private var triedCenter = false
     @Volatile private var scanGeneration = 0
     private class PhotoCapture(val useCase: ImageCapture, val decoder: CameraFrameDecoder) {
         val stillFrame = CameraStillFrame()
@@ -97,6 +101,9 @@ internal class CameraScanDialog(
         var generation = -1
         var inFlight = false
         var failures = 0
+        var initialFocusRequested = false
+        var focusRequest = 0
+        var waitForFocusUntil = 0L
     }
     private val autoSave = Runnable {
         autoSavePending = false
@@ -177,7 +184,7 @@ internal class CameraScanDialog(
     }
 
     private fun newCollection() = CameraCollection(session.template, session.box.takeIf { live },
-        if (live) session.packs else emptyList(), previousCodes)
+        if (live) session.packs else emptyList(), previousCodes + (if (live) reservedCodes() else emptySet()))
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(activity)
@@ -231,6 +238,8 @@ internal class CameraScanDialog(
         lastFocusTime = 0
         lastZoomTime = 0
         manualFocusUntil = 0
+        searchingSince = 0
+        triedCenter = false
         autoZoomed = false
         manualZoom = false
         photoProgress = 0
@@ -271,6 +280,15 @@ internal class CameraScanDialog(
             binding.preview.previewStreamState.value != PreviewView.StreamState.STREAMING) return
         if (dialog.window?.decorView?.hasWindowFocus() != true) {
             schedulePhoto(250)
+            return
+        }
+        if (!photo.initialFocusRequested) {
+            photo.initialFocusRequested = true
+            camera?.let { focusAt(it, binding.preview.width / 2f, binding.preview.height / 2f, .25f) }
+        }
+        val focusDelay = photo.waitForFocusUntil - SystemClock.elapsedRealtime()
+        if (focusDelay > 0) {
+            schedulePhoto(focusDelay)
             return
         }
         val generation = scanGeneration
@@ -359,19 +377,31 @@ internal class CameraScanDialog(
             if (event.pointerCount > 1) pinched = true
             pinch.onTouchEvent(event)
             if (event.actionMasked == MotionEvent.ACTION_UP && !pinched) {
-                manualFocusUntil = SystemClock.elapsedRealtime() + 1_250
-                focusAt(bound, event.x, event.y)
+                manualFocusUntil = SystemClock.elapsedRealtime() + 1_050
+                focusAt(bound, event.x, event.y, .20f)
                 view.performClick()
             }
             true
         }
     }
 
-    private fun focusAt(bound: Camera, x: Float, y: Float) {
-        val point = binding.preview.meteringPointFactory.createPoint(x, y, .16f)
+    private fun focusAt(bound: Camera, x: Float, y: Float, area: Float) {
+        val point = binding.preview.meteringPointFactory.createPoint(x, y, area)
         val focus = FocusMeteringAction.Builder(point, FocusMeteringAction.FLAG_AF)
-            .setAutoCancelDuration(1_100, TimeUnit.MILLISECONDS).build()
-        if (bound.cameraInfo.isFocusMeteringSupported(focus)) bound.cameraControl.startFocusAndMetering(focus)
+            .setAutoCancelDuration(900, TimeUnit.MILLISECONDS).build()
+        if (!bound.cameraInfo.isFocusMeteringSupported(focus)) return
+        lastFocusTime = SystemClock.elapsedRealtime()
+        val result = bound.cameraControl.startFocusAndMetering(focus)
+        val photo = photoCapture ?: return
+        val request = ++photo.focusRequest
+        photo.waitForFocusUntil = lastFocusTime + 420
+        result.addListener({
+            if (photoCapture === photo && request == photo.focusRequest &&
+                SystemClock.elapsedRealtime() < photo.waitForFocusUntil) {
+                photo.waitForFocusUntil = 0
+                schedulePhoto(40)
+            }
+        }, mainExecutor)
     }
 
     private fun aimAtUnreadCode(visible: List<CameraDetection>, allowZoom: Boolean = true) {
@@ -379,9 +409,18 @@ internal class CameraScanDialog(
         val width = binding.preview.width.toFloat()
         val height = binding.preview.height.toFloat()
         val now = SystemClock.elapsedRealtime()
-        if (now < manualFocusUntil) return
-        val unread = if (collection.isComplete || collection.boxConflict) emptyList()
-            else visible.filter { it.decodedKey == null }
+        if (now < manualFocusUntil || collection.isComplete || collection.boxConflict) return
+        if (visible.isEmpty()) {
+            if (searchingSince == 0L) searchingSince = now
+            if (!triedCenter && now - searchingSince >= 240 && now - lastFocusTime >= 600) {
+                triedCenter = true
+                focusAt(bound, width / 2, height / 2, .25f)
+            }
+        } else {
+            searchingSince = 0
+            triedCenter = false
+        }
+        val unread = visible.filter { it.decodedKey == null }
         val target = unread.minByOrNull { abs(it.centerX / width - .5f) + abs(it.centerY / height - .5f) }
         val zoom = bound.cameraInfo.zoomState.value
         if (target == null) {
@@ -401,8 +440,9 @@ internal class CameraScanDialog(
             abs(target.centerX - other.centerX) < width * .07f &&
             abs(target.centerY - other.centerY) < height * .07f
         val stable = near(previousTarget)
-        previousTarget = target
-        if (allowZoom && stable && unread.size == 1 && !manualZoom && zoom != null && now - lastZoomTime >= 650) {
+        if (allowZoom) previousTarget = target
+        if (allowZoom && stable && unread.size == 1 && !manualZoom && zoom != null &&
+            now - lastZoomTime >= 650 && now - lastFocusTime >= 120) {
             val ratio = cameraZoomForCode(visible, target.span, width, height, zoom.zoomRatio, zoom.maxZoomRatio)
             if (ratio != null) {
                 autoZoomed = true
@@ -412,11 +452,10 @@ internal class CameraScanDialog(
                 return
             }
         }
-        if (now - lastZoomTime < 160 || now - lastFocusTime < 350) return
+        if (now - lastZoomTime < 120 || now - lastFocusTime < 300) return
         if (!near(focusedTarget)) {
-            lastFocusTime = now
             focusedTarget = target
-            focusAt(bound, target.centerX, target.centerY)
+            focusAt(bound, target.centerX, target.centerY, .12f)
         }
     }
 
@@ -427,9 +466,18 @@ internal class CameraScanDialog(
             lastFrameTime = now
             val generation = scanGeneration
             val mapping = transformFactory.getOutputTransform(image)
-            val detections = decoder.read(MatrixFrame(image))
+            val detections = decoder.read(MatrixFrame(image)) { coarse ->
+                if (coarse.isEmpty() || coarse.any { it.decodedKey == null }) {
+                    val candidates = coarse.map { it.copy(corners = it.corners.copyOf()) }
+                    mainExecutor.execute {
+                        if (acceptVideoResult(source, generation)) {
+                            visibleCodes(mapping, candidates)?.let { aimAtUnreadCode(it, allowZoom = false) }
+                        }
+                    }
+                }
+            }
             activity.runOnUiThread {
-                if (!closed && analysis === source && generation == scanGeneration) {
+                if (acceptVideoResult(source, generation)) {
                     visibleCodes(mapping, detections)?.let { displayFrame(it) }
                 }
             }
@@ -441,6 +489,10 @@ internal class CameraScanDialog(
             image.close()
         }
     }
+
+    private fun acceptVideoResult(source: ImageAnalysis, generation: Int) =
+        !closed && analysis === source && generation == scanGeneration &&
+            dialog.window?.decorView?.hasWindowFocus() == true
 
     private fun visibleCodes(source: OutputTransform, detections: List<CameraDetection>): List<CameraDetection>? {
         val target = binding.preview.outputTransform ?: return null
@@ -454,10 +506,11 @@ internal class CameraScanDialog(
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
         val wasOpen = collection.box != null
         val wasComplete = collection.isComplete
-        val states = collection.observe(visible.map { it.decodedKey } + earlierCodes)
-        binding.codeOverlay.update(visible.mapIndexed { i, detection -> detection.copy(state = states[i]) })
+        val observation = collection.observe(visible.map { it.decodedKey } + earlierCodes)
+        binding.codeOverlay.update(visible.mapIndexed { i, detection -> detection.copy(state = observation.states[i]) })
         aimAtUnreadCode(visible)
         if (!wasOpen && collection.box != null && !collection.boxConflict) onOpened()
+        if (observation.newPacks > 0) onPacksAccepted(observation.newPacks)
         if (!live && !wasComplete && collection.isComplete) onTestAssembled()
         if (!collection.isComplete) binding.root.removeCallbacks(autoSave)
         if ((!wasComplete || !autoSavePending) && collection.isComplete) scheduleSave()

@@ -1,6 +1,7 @@
 package com.tsd.czsetcollector
 
 internal enum class CameraCodeState { UNREAD, READ, REJECTED }
+internal data class CameraObservation(val states: List<CameraCodeState>, val newPacks: Int)
 
 internal data class CameraSession(val template: Template, val environment: String, val sessionId: String?, val currentId: String?,
     val box: String?, val packs: List<String>)
@@ -31,7 +32,8 @@ internal class CameraCollection(
         }
     }
 
-    fun observe(rawCodes: List<String?>): List<CameraCodeState> {
+    fun observe(rawCodes: List<String?>): CameraObservation {
+        val before = count
         val codes = rawCodes.map { raw ->
             raw?.let { try { Codes.normalize(it) } catch (_: IllegalArgumentException) { null } }
         }
@@ -66,7 +68,7 @@ internal class CameraCollection(
             }
         }
         rejectedInFrame = states.count { it == CameraCodeState.REJECTED }
-        return states
+        return CameraObservation(states, count - before)
     }
 
     fun reset() {
