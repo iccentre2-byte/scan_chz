@@ -8,21 +8,33 @@ import kotlin.math.abs
 
 internal data class NativeMatrixResult(val corners: FloatArray, val bytes: ByteArray?)
 
+internal data class MatrixFrame(
+    val pixels: ByteBuffer,
+    val rowStride: Int,
+    val pixelStride: Int,
+    val crop: Rect,
+    val rotation: Int,
+) {
+    constructor(image: ImageProxy) : this(
+        image.planes[0].buffer, image.planes[0].rowStride, image.planes[0].pixelStride,
+        Rect(image.cropRect), image.imageInfo.rotationDegrees,
+    )
+}
+
 /** Native ZXing reads the Y plane in place, including the original GS1 separator bytes. */
 internal object NativeDataMatrix {
     init { System.loadLibrary("chz_datamatrix") }
 
-    fun read(image: ImageProxy, crop: Rect, detail: Boolean): List<CameraDetection> {
-        val plane = image.planes[0]
-        return readWindow(plane.buffer, plane.rowStride, plane.pixelStride, crop.left, crop.top, crop.width(), crop.height(),
-            image.imageInfo.rotationDegrees, detail).mapNotNull { result ->
+    fun read(frame: MatrixFrame, crop: Rect, detail: Boolean): List<CameraDetection> {
+        return readWindow(frame.pixels, frame.rowStride, frame.pixelStride, crop.left, crop.top, crop.width(), crop.height(),
+            frame.rotation, detail).mapNotNull { result ->
             val points = result.corners
             if (points[0] == points[4] && points[1] == points[5]) null
             else CameraDetection(points, decodedText(result.bytes))
         }
     }
 
-    fun refine(image: ImageProxy, crop: Rect, candidate: CameraDetection): CameraDetection? {
+    fun refine(frame: MatrixFrame, crop: Rect, candidate: CameraDetection): CameraDetection? {
         val points = candidate.corners
         val area = abs((points[4] - points[0]) * (points[7] - points[3]) -
             (points[5] - points[1]) * (points[6] - points[2])) / 2
@@ -32,9 +44,8 @@ internal object NativeDataMatrix {
         val square = floatArrayOf(16f, 16f, 239f, 16f, 239f, 239f, 16f, 239f)
         if (!normalization.setPolyToPoly(square, 0, points, 0, 4)) return null
         val mapping = FloatArray(9).also(normalization::getValues)
-        val plane = image.planes[0]
-        val bytes = readRectified(plane.buffer, plane.rowStride, plane.pixelStride, crop.left, crop.top, crop.width(), crop.height(),
-            image.imageInfo.rotationDegrees, mapping)
+        val bytes = readRectified(frame.pixels, frame.rowStride, frame.pixelStride, crop.left, crop.top, crop.width(), crop.height(),
+            frame.rotation, mapping)
         val text = decodedText(bytes) ?: return null
         return candidate.copy(decodedKey = text)
     }

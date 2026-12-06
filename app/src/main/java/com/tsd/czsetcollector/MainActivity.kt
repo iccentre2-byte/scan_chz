@@ -500,7 +500,7 @@ class MainActivity:AppCompatActivity() {
         hideKeyboard()
         cameraDialog = CameraScanDialog(this, plan, savedState,
             onOpened = { scanFeedback?.playCamera(ScanSignal.OPENED) },
-            onTestCompleted = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
+            onTestAssembled = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
             onSave = ::saveCameraBatch,
             onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
         ).also { it.show() }
