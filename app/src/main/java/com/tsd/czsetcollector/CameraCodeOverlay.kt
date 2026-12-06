@@ -14,7 +14,12 @@ internal data class CameraDetection(
     val corners: FloatArray,
     val decodedKey: String?,
     val state: CameraCodeState = CameraCodeState.UNREAD,
-)
+) {
+    val centerX get() = (corners[0] + corners[2] + corners[4] + corners[6]) * .25f
+    val centerY get() = (corners[1] + corners[3] + corners[5] + corners[7]) * .25f
+    val span get() = maxOf(abs(corners[0] - corners[4]), abs(corners[1] - corners[5]),
+        abs(corners[2] - corners[6]), abs(corners[3] - corners[7]))
+}
 
 class CameraCodeOverlay(context: Context, attrs: AttributeSet?) : View(context, attrs) {
     private data class Marker(var detection: CameraDetection, val firstSeen: Long, var lastSeen: Long)

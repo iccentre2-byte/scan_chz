@@ -1,5 +1,6 @@
 package com.tsd.czsetcollector
 
+import android.Manifest
 import android.content.*
 import android.content.pm.PackageManager
 import android.content.res.Configuration
@@ -22,6 +23,7 @@ import android.widget.*
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -68,8 +70,11 @@ class MainActivity:AppCompatActivity() {
     private var historyOptions=emptyList<SessionOption>()
     private var keyboardSuppressed=false
     private var activeToast:Toast?=null
-    private val cameraScan = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
-        if (result.resultCode == RESULT_OK) result.data?.let(::saveCameraBatch)
+    private var cameraDialog: CameraScanDialog? = null
+    private var restoredCameraState: Bundle? = null
+    private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) openPhoneCamera()
+        else toast("Разрешите доступ к камере в настройках Android.")
     }
     private val receiveBluetoothFile=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         if(uri!=null)attempt{
@@ -155,6 +160,7 @@ class MainActivity:AppCompatActivity() {
     }
     override fun onCreate(savedInstanceState:Bundle?) {
         super.onCreate(savedInstanceState);b=ActivityMainBinding.inflate(layoutInflater);setContentView(b.root)
+        restoredCameraState = savedInstanceState?.getBundle("camera_dialog")
         ViewCompat.setOnApplyWindowInsetsListener(b.root){view,insets->
             if(insets.isVisible(WindowInsetsCompat.Type.ime()) && workKeyboardCanHide()){
                 view.post{hideWorkKeyboard()}
@@ -197,6 +203,10 @@ class MainActivity:AppCompatActivity() {
     override fun onResume(){
         super.onResume();foreground=true
         scanFeedback?.resume()
+        restoredCameraState?.let { state ->
+            restoredCameraState = null
+            openPhoneCamera(state)
+        }
         val f=IntentFilter().apply {
             addAction("com.android.server.scannerservice.broadcast");addAction("com.m3.scan.action.SCANNER_OUTPUT")
             addAction("android.intent.ACTION_DECODE_DATA");addAction("com.scan.output");addAction("com.tsd.czsetcollector.SCAN_ACTION")
@@ -216,7 +226,11 @@ class MainActivity:AppCompatActivity() {
         if(hasFocus)b.root.post{hideWorkKeyboard()}
         else if(work.streaming)pauseFlow()
     }
-    override fun onDestroy(){scanFeedback?.pause();scope.cancel();mainHandler.removeCallbacksAndMessages(null);super.onDestroy()}
+    override fun onSaveInstanceState(outState: Bundle) {
+        cameraDialog?.let { outState.putBundle("camera_dialog", it.saveState()) }
+        super.onSaveInstanceState(outState)
+    }
+    override fun onDestroy(){cameraDialog?.dismiss();scanFeedback?.pause();scope.cancel();mainHandler.removeCallbacksAndMessages(null);super.onDestroy()}
     private fun listeners(){
         b.btnResumeAfterUpdate.setOnClickListener{maintenance=false;render()}
         b.btnFeedbackSettings.setOnClickListener{feedbackSettings()}
@@ -294,16 +308,7 @@ class MainActivity:AppCompatActivity() {
         b.btnFlow.setOnClickListener {if(work.streaming)pauseFlow() else attempt{startFlow()}}
         b.btnCameraScan.visibility = if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) View.VISIBLE else View.GONE
         b.btnCameraScan.setOnClickListener {
-            if (!canReceive()) return@setOnClickListener
-            val profile = checkNotNull(work.profile)
-            if (profile.template.setGtin in profile.template.expected) {
-                toast("GTIN коробки и пачек совпадают. Используйте поочерёдное сканирование.")
-                return@setOnClickListener
-            }
-            pauseFlow()
-            clearScanInput()
-            hideKeyboard()
-            cameraScan.launch(CameraScanActivity.launchIntent(this, profile.template, snapshot))
+            if (canReceive()) openPhoneCamera()
         }
         b.btnDeleteProfile.setOnClickListener {
             if(work.profile!=null || snapshot.current!=null || halted || editorOpen)return@setOnClickListener
@@ -411,7 +416,7 @@ class MainActivity:AppCompatActivity() {
             Template(gtin,b.compositionEditor.composition()))
     }
     private fun scan(raw:String){
-        if(halted || maintenance || !foreground || dialogDepth>0)return
+        if(halted || maintenance || !foreground || dialogDepth>0 || cameraDialog!=null)return
         if(editorOpen && work.profile==null && !pairMode){
             attempt{
                 val target=checkNotNull(editorScanTarget){"Нажмите «Скан» рядом с GTIN набора или пачки"}
@@ -471,25 +476,46 @@ class MainActivity:AppCompatActivity() {
     }
     private fun showScanResult(message:String,error:Boolean=false,signal:ScanSignal?=null){scanResult=message;scanResultError=error;lastScanSignal=signal;render()}
 
-    private fun saveCameraBatch(data: Intent) {
-        val profile = work.profile ?: return
-        if (halted || maintenance || pairMode || dialogDepth > 0) return
-        val codes = data.getStringArrayListExtra(CameraScanActivity.CODES) ?: return
-        try {
-            check(data.getStringExtra(CameraScanActivity.SESSION) == SessionAccounting.active(snapshot)?.id &&
-                data.getStringExtra(CameraScanActivity.CURRENT) == snapshot.current?.id) {
-                "Рабочий набор изменился. Откройте камеру заново."
-            }
-            val result = CollectionScan.completeCameraBatch(snapshot, profile, codes)
-            if (!persist(result.snapshot)) return
-            snapshot = result.snapshot
-            workScreen.savedCompletion(snapshot)
-            showScanResult(result.message, signal = ScanSignal.COMPLETED)
-            log(result.message)
-            b.root.post { scanFeedback?.play(ScanSignal.COMPLETED) }
-        } catch (e: Exception) {
-            showScanResult(e.message ?: "Не удалось сохранить набор, считанный камерой.", error = true)
+    private fun cameraSession(): CameraSession? {
+        val profile = work.profile ?: return null
+        if (!SessionAccounting.ready(snapshot) || halted || maintenance || pairMode || dialogDepth > 0) return null
+        val current = snapshot.current
+        return CameraSession(profile.template, profile.environment, SessionAccounting.active(snapshot)?.id, current?.id,
+            current?.setCode, current?.children.orEmpty().toList())
+    }
+
+    private fun openPhoneCamera(savedState: Bundle? = null) {
+        if (!canReceive()) return
+        val plan = cameraSession() ?: return
+        if (plan.template.setGtin in plan.template.expected) {
+            toast("GTIN коробки и пачек совпадают. Используйте поочерёдное сканирование.")
+            return
         }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            cameraPermission.launch(Manifest.permission.CAMERA)
+            return
+        }
+        pauseFlow()
+        clearScanInput()
+        hideKeyboard()
+        cameraDialog = CameraScanDialog(this, plan, savedState,
+            onOpened = { scanFeedback?.playCamera(ScanSignal.OPENED) },
+            onTestCompleted = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
+            onSave = ::saveCameraBatch,
+            onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
+        ).also { it.show() }
+    }
+
+    private fun saveCameraBatch(plan: CameraSession, codes: List<String>): Result<CameraSession?> = runCatching {
+        check(foreground && plan == cameraSession()) { "Рабочий набор изменился. Откройте камеру заново." }
+        val result = CollectionScan.completeCameraBatch(snapshot, checkNotNull(work.profile), codes)
+        check(persist(result.snapshot)) { "Не удалось сохранить набор. Проверьте состояние очереди." }
+        snapshot = result.snapshot
+        workScreen.savedCompletion(snapshot)
+        showScanResult(result.message, signal = ScanSignal.COMPLETED)
+        log(result.message)
+        scanFeedback?.playCamera(ScanSignal.COMPLETED)
+        cameraSession()
     }
     private fun savedScanVoice() = if(prefs.getString("scan_voice_type",null)==ScanVoice.FEMALE.name) ScanVoice.FEMALE else ScanVoice.ORIGINAL
 
@@ -906,8 +932,8 @@ class MainActivity:AppCompatActivity() {
         pauseFlow();dialogDepth++
         return AlertDialog.Builder(this).setOnDismissListener{dialogDepth=(dialogDepth-1).coerceAtLeast(0);onDismiss();render()}
     }
-    private fun canReceive()=work.canReceive(foreground,halted,dialogDepth>0)&&!pairMode&&!maintenance&&SessionAccounting.ready(snapshot)
-    private fun canFlow()=work.canTrigger(foreground,halted,dialogDepth>0)&&!pairMode&&!maintenance&&SessionAccounting.ready(snapshot)
+    private fun canReceive()=work.canReceive(foreground,halted,dialogDepth>0)&&!pairMode&&!maintenance&&cameraDialog==null&&SessionAccounting.ready(snapshot)
+    private fun canFlow()=work.canTrigger(foreground,halted,dialogDepth>0)&&!pairMode&&!maintenance&&cameraDialog==null&&SessionAccounting.ready(snapshot)
     private fun startFlow(){
         check(canReceive()){ "Сначала войдите в рабочий экран и закройте диалог" }
         clearScanInput();b.etScanInput.requestFocus();hideKeyboard()
