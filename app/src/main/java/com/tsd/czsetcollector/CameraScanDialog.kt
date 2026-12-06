@@ -13,6 +13,7 @@ import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalZeroShutterLag
 import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
@@ -45,12 +46,13 @@ import kotlin.math.abs
 private const val SHOTS_PER_SERIES = 5
 private const val SHOT_INTERVAL_MS = 333L
 
-@OptIn(markerClass = [TransformExperimental::class])
+@OptIn(markerClass = [TransformExperimental::class, ExperimentalZeroShutterLag::class])
 internal class CameraScanDialog(
     private val activity: AppCompatActivity,
     private var session: CameraSession,
     savedState: Bundle?,
-    private val reservedCodes: () -> Set<String>,
+    private val reservedCodes: (String) -> Set<String>,
+    private val onCheckFirstProfile: (List<String?>) -> Boolean,
     private val onOpened: () -> Unit,
     private val onPacksAccepted: (Int) -> Unit,
     private val onTestAssembled: () -> Unit,
@@ -77,6 +79,7 @@ internal class CameraScanDialog(
     private var photoMode = savedState?.getBoolean("photoMode") ?: false
     private var photoProgress = 0
     private var photoTiming: String? = null
+    private var useZeroShutterLag = true
     private val nextPhoto = Runnable { takePhoto() }
     private val streamObserver = Observer<PreviewView.StreamState> { schedulePhoto(220) }
     private val torchObserver = Observer<Int> { state ->
@@ -107,7 +110,7 @@ internal class CameraScanDialog(
     @Volatile private var scanGeneration = 0
     private class PhotoCapture(val useCase: ImageCapture) {
         var series: PhotoBurst? = null
-        var inFlight = false
+        var inFlight = 0
         var failures = 0
         var initialFocusRequested = false
         var focusRequest = 0
@@ -201,7 +204,19 @@ internal class CameraScanDialog(
     }
 
     private fun newCollection() = CameraCollection(session.template, session.box.takeIf { live },
-        if (live) session.packs else emptyList(), previousCodes + (if (live) reservedCodes() else emptySet()))
+        if (live) session.packs else emptyList(), previousCodes + (if (live) reservedCodes(session.environment) else emptySet()))
+
+    fun replaceFirstProfile(next: CameraSession) {
+        session = next
+        scanGeneration++
+        previousCodes = emptySet()
+        collection = newCollection()
+        setSaved = false
+        binding.codeOverlay.clear()
+        binding.root.removeCallbacks(autoSave)
+        schedulePhoto()
+        render()
+    }
 
     private fun startCamera() {
         val future = ProcessCameraProvider.getInstance(activity)
@@ -236,7 +251,8 @@ internal class CameraScanDialog(
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
             .setResolutionSelector(resolution(2560, 1920)).build().also(group::addUseCase)
         val still = if (!photoMode) null else ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setCaptureMode(if (useZeroShutterLag) ImageCapture.CAPTURE_MODE_ZERO_SHUTTER_LAG
+                else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
             .setResolutionSelector(resolution(2048, 1536)).build().also(group::addUseCase)
         val bound = try {
             cameraProvider.bindToLifecycle(activity, selector, group.build())
@@ -274,6 +290,12 @@ internal class CameraScanDialog(
     ).build()
 
     private fun fallBackFromPhotos() {
+        if (useZeroShutterLag) {
+            useZeroShutterLag = false
+            scanGeneration++
+            provider?.let(::bindCamera)
+            return
+        }
         photoMode = false
         scanGeneration++
         binding.cameraPhotoMode.isChecked = false
@@ -285,7 +307,7 @@ internal class CameraScanDialog(
         binding.root.removeCallbacks(nextPhoto)
         val photo = photoCapture ?: return
         val series = photo.series
-        if (!closed && !photo.inFlight && cameraError == null && saveError == null &&
+        if (!closed && photo.inFlight < 2 && cameraError == null && saveError == null &&
             !collection.isComplete && !collection.boxConflict &&
             (series == null || series.requested < SHOTS_PER_SERIES) &&
             binding.preview.previewStreamState.value == PreviewView.StreamState.STREAMING) {
@@ -296,7 +318,7 @@ internal class CameraScanDialog(
 
     private fun takePhoto() {
         val photo = photoCapture ?: return
-        if (closed || photo.inFlight || cameraError != null || saveError != null ||
+        if (closed || photo.inFlight >= 2 || cameraError != null || saveError != null ||
             collection.isComplete || collection.boxConflict ||
             binding.preview.previewStreamState.value != PreviewView.StreamState.STREAMING) return
         if (dialog.window?.decorView?.hasWindowFocus() != true) {
@@ -324,7 +346,7 @@ internal class CameraScanDialog(
             }
         val index = series.requested++
         series.nextShotAt = now + SHOT_INTERVAL_MS
-        photo.inFlight = true
+        photo.inFlight++
         photo.useCase.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
                 val capturedAt = SystemClock.elapsedRealtime()
@@ -342,6 +364,7 @@ internal class CameraScanDialog(
                 deliverPhoto(photo, series, index, null, SystemClock.elapsedRealtime())
             }
         })
+        if (photo.series === series) schedulePhoto(0)
     }
 
     private fun isCurrentPhoto(photo: PhotoCapture, series: PhotoBurst) =
@@ -358,7 +381,7 @@ internal class CameraScanDialog(
     private fun deliverPhoto(photo: PhotoCapture, series: PhotoBurst, index: Int,
                              shot: Pair<OutputTransform, CameraStillFrame.Shot>?, capturedAt: Long) {
         if (photoCapture !== photo) return
-        photo.inFlight = false
+        photo.inFlight--
         if (!isCurrentPhoto(photo, series)) {
             discardPhoto(photo, series)
             schedulePhoto()
@@ -569,9 +592,11 @@ internal class CameraScanDialog(
     }
 
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
+        val codes = visible.map { it.decodedKey } + earlierCodes
+        if (collection.box == null && !collection.boxConflict && onCheckFirstProfile(codes)) return
         val wasOpen = collection.box != null
         val wasComplete = collection.isComplete
-        val observation = collection.observe(visible.map { it.decodedKey } + earlierCodes)
+        val observation = collection.observe(codes)
         binding.codeOverlay.update(visible.mapIndexed { i, detection -> detection.copy(state = observation.states[i]) })
         aimAtUnreadCode(visible)
         if (!wasOpen && collection.box != null && !collection.boxConflict) onOpened()
