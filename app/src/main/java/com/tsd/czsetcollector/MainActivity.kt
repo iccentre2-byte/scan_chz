@@ -442,6 +442,12 @@ class MainActivity:AppCompatActivity() {
             val code=Codes.normalize(raw)
             val now=SystemClock.elapsedRealtime()
             if(!scanEcho.accept(code,now))return
+            if (checkFirstBoxProfile(listOf(code), camera = false)) return
+            if (SessionAccounting.awaitingFirstBox(snapshot) &&
+                code.substring(2, 16) != profile.template.setGtin &&
+                code.substring(2, 16) !in profile.template.expected) {
+                throw IllegalArgumentException("GTIN коробки не совпадает с профилем «${profile.title}». Проверьте выбранный профиль.")
+            }
             val result=CollectionScan.accept(snapshot,profile,code){next->persist(next)}
             if(result==null){showScanResult("Код не принят: ошибка сохранения.",true);return}
             snapshot=result.snapshot
@@ -476,6 +482,49 @@ class MainActivity:AppCompatActivity() {
     }
     private fun showScanResult(message:String,error:Boolean=false,signal:ScanSignal?=null){scanResult=message;scanResultError=error;lastScanSignal=signal;render()}
 
+    private var dismissedCameraProfileGtin: String? = null
+
+    private fun checkFirstBoxProfile(codes: List<String?>, camera: Boolean): Boolean {
+        if (!SessionAccounting.awaitingFirstBox(snapshot) || dialogDepth > 0) return false
+        val current = work.profile ?: return false
+        val sessionId = SessionAccounting.active(snapshot)?.id ?: return false
+        val match = FirstBoxProfile.find(codes, current, profiles, camera) ?: return false
+        if (camera && dismissedCameraProfileGtin == match.gtin) return false
+        var selectedCandidate = match.candidates.indexOfFirst { it.environment == current.environment }.coerceAtLeast(0)
+        var accepted: OrganizationProfile? = null
+        val labels = match.candidates.map {
+            "${it.title} · ИНН ${it.inn} · ${if (it.environment == "production") "реальный контур" else "песочница"}"
+        }
+        val builder = guardDialog(onDismiss = {
+            val nextProfile = accepted
+            if (nextProfile == null) {
+                if (camera) dismissedCameraProfileGtin = match.gtin
+                showScanResult("Профиль «${current.title}» оставлен. Считайте коробку из этого профиля.")
+            } else attempt {
+                check(work.profile == current && nextProfile in profiles) { "Профиль изменился. Повторите сканирование." }
+                val next = SessionAccounting.changeProfileBeforeFirstBox(snapshot, sessionId, nextProfile)
+                if (!persist(next)) return@attempt
+                snapshot = next
+                work.leave(null)
+                work.enter(checkNotNull(SessionAccounting.active(next)).profile, null)
+                selected = profiles.indexOf(nextProfile)
+                b.spinnerProfiles.setSelection(selected)
+                dismissedCameraProfileGtin = null
+                if (camera) cameraSession()?.let { cameraDialog?.replaceFirstProfile(it) }
+                showScanResult("Выбран профиль «${nextProfile.title}». Считайте коробку.")
+            }
+        }).setTitle("Сменить профиль по GTIN ${match.gtin}?")
+            .setNegativeButton("Нет", null)
+            .setPositiveButton("Да") { _, _ -> accepted = match.candidates[selectedCandidate] }
+        if (labels.size == 1) {
+            builder.setMessage("Сейчас выбран «${current.title}» · ИНН ${current.inn}.\n\nПодходит: ${labels.single()}.")
+        } else {
+            builder.setSingleChoiceItems(labels.toTypedArray(), selectedCandidate) { _, which -> selectedCandidate = which }
+        }
+        builder.show()
+        return true
+    }
+
     private fun cameraSession(): CameraSession? {
         val profile = work.profile ?: return null
         if (!SessionAccounting.ready(snapshot) || halted || maintenance || pairMode || dialogDepth > 0) return null
@@ -498,8 +547,10 @@ class MainActivity:AppCompatActivity() {
         pauseFlow()
         clearScanInput()
         hideKeyboard()
+        dismissedCameraProfileGtin = null
         cameraDialog = CameraScanDialog(this, plan, savedState,
-            reservedCodes = { CollectionScan.reservedCodes(snapshot, plan.environment) },
+            reservedCodes = { environment -> CollectionScan.reservedCodes(snapshot, environment) },
+            onCheckFirstProfile = { codes -> checkFirstBoxProfile(codes, camera = true) },
             onOpened = { scanFeedback?.playCamera(ScanSignal.OPENED) },
             onPacksAccepted = { count -> scanFeedback?.playCameraPacks(count) },
             onTestAssembled = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
