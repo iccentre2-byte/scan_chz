@@ -14,19 +14,22 @@
                 <Spinner android:id="@+id/spinnerProfiles" android:layout_width="match_parent" android:layout_height="48dp" />
                 <TextView android:id="@+id/tvProfileSummary" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Выберите сохранённый профиль" android:textSize="15sp" android:paddingTop="6dp" android:paddingBottom="6dp" />
                 <Button android:id="@+id/btnStartWork" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Начать работу" android:minHeight="48dp" />
+                <Button android:id="@+id/btnProfileActions" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Управление профилями" android:minHeight="48dp" />
+                <LinearLayout android:id="@+id/profileActions" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
+                    <Button android:id="@+id/btnEditProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Настроить профиль" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnNewProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Создать новый профиль" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnDuplicateProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Создать копию выбранного профиля" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnDeleteProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить выбранный профиль" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnBackupAll" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Резервная копия профилей и очереди" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnExportProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Экспорт всех профилей и шаблонов" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnImportProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Импорт профилей из резервной копии" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnImportQueue" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Импорт очереди и истории в пустое хранилище" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnShareProfileToTsd" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Передать профиль или набор на другой ТСД" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnReceiveFromTsd" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Принять файл с другого ТСД" android:minHeight="48dp" />
+                </LinearLayout>
                 <Button android:id="@+id/btnViewQueue" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Все наборы и история сессий" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRemoveSetFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRefreshFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />
-                <Button android:id="@+id/btnEditProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Настроить профиль" android:minHeight="48dp" />
-                <Button android:id="@+id/btnNewProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Создать новый профиль" android:minHeight="48dp" />
-                <Button android:id="@+id/btnDuplicateProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Создать копию выбранного профиля" android:minHeight="48dp" />
-                <Button android:id="@+id/btnDeleteProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить выбранный профиль" android:minHeight="48dp" />
-                <Button android:id="@+id/btnBackupAll" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Резервная копия профилей и очереди" android:minHeight="48dp" />
-                <Button android:id="@+id/btnExportProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Экспорт всех профилей и шаблонов" android:minHeight="48dp" />
-                <Button android:id="@+id/btnImportProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Импорт профилей из резервной копии" android:minHeight="48dp" />
-                <Button android:id="@+id/btnImportQueue" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Импорт очереди и истории в пустое хранилище" android:minHeight="48dp" />
-                <Button android:id="@+id/btnShareProfileToTsd" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Передать профиль или набор на другой ТСД" android:minHeight="48dp" />
-                <Button android:id="@+id/btnReceiveFromTsd" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Принять файл с другого ТСД" android:minHeight="48dp" />
                 <LinearLayout android:id="@+id/profileEditor" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
                     <EditText android:id="@+id/etProfileTitle" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="Название профиля: Кириешки 6 / ИП" android:inputType="text" android:minLines="1" android:minHeight="48dp" android:gravity="top|start" />
                     <EditText android:id="@+id/etInn" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="ИНН организации или ИП" android:inputType="number" android:minLines="1" android:minHeight="48dp" android:gravity="top|start" />
@@ -42,6 +45,7 @@
                     <com.tsd.czsetcollector.ProfileCompositionEditor android:id="@+id/compositionEditor" android:layout_width="match_parent" android:layout_height="wrap_content" />
                     <Button android:id="@+id/btnAddCompositionRow" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Добавить GTIN в состав" android:minHeight="48dp" />
                     <Button android:id="@+id/btnSaveProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Сохранить профиль и состав" android:minHeight="48dp" />
+                    <Button android:id="@+id/btnCloseProfileEditor" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Закрыть настройки без сохранения" android:minHeight="48dp" />
                 </LinearLayout>
             </LinearLayout>
         </ScrollView>
