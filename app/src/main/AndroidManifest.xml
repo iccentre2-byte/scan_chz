@@ -31,8 +31,6 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".CameraScanActivity" android:exported="false" />
-
         <!-- Экспорт журнала и резервной копии; автозагрузка APK отключена -->
         <provider
             android:name="androidx.core.content.FileProvider"

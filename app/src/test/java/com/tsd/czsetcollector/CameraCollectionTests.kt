@@ -61,4 +61,22 @@ class CameraCollectionTests {
         assertNull(result.snapshot.current)
         assertEquals(box, result.snapshot.jobs.single().setCode)
     }
+
+    @Test fun previousBoxCannotOpenAgainWhileNextBoxAndPacksAreAccepted() {
+        val nextBox = code(boxGtin, 7)
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 1)), null, emptyList(), setOf(box, pack))
+        assertEquals(listOf(CameraCodeState.REJECTED, CameraCodeState.REJECTED), collection.observe(listOf(box, pack)))
+        assertNull(collection.box)
+        collection.observe(listOf(box, nextBox, pack, extra))
+        assertFalse(collection.boxConflict)
+        assertEquals(listOf(nextBox, extra), collection.completeCodes())
+    }
+
+    @Test fun overlappingCropCoordinatesMapToTheRotatedPreviewAtEveryOrientation() {
+        fun offset(rotation: Int) = rotatedCropOffset(10, 20, 410, 320, 40, 70, 310, 290, rotation)
+        assertEquals(30 to 50, offset(0))
+        assertEquals(30 to 30, offset(90))
+        assertEquals(100 to 30, offset(180))
+        assertEquals(50 to 100, offset(270))
+    }
 }

@@ -2,11 +2,15 @@ package com.tsd.czsetcollector
 
 internal enum class CameraCodeState { UNREAD, READ, REJECTED }
 
+internal data class CameraSession(val template: Template, val environment: String, val sessionId: String?, val currentId: String?,
+    val box: String?, val packs: List<String>)
+
 /** Holds one camera batch in memory until the user confirms the complete set. */
 internal class CameraCollection(
     private val template: Template,
     private val existingBox: String?,
     existingPacks: List<String>,
+    private val previousSetCodes: Set<String> = emptySet(),
 ) {
     private val originalPacks = existingPacks.toSet()
     private val packs = linkedSetOf<String>().apply { addAll(originalPacks) }
@@ -31,7 +35,7 @@ internal class CameraCollection(
         val codes = rawCodes.map { raw ->
             raw?.let { try { Codes.normalize(it) } catch (_: IllegalArgumentException) { null } }
         }
-        val boxes = codes.filterNotNull().filter { it.substring(2, 16) == template.setGtin }.toSet()
+        val boxes = codes.filterNotNull().filter { it !in previousSetCodes && it.substring(2, 16) == template.setGtin }.toSet()
         if (box == null && !boxConflict) box = boxes.singleOrNull()
         if (boxes.size > 1 || box != null && boxes.any { it != box }) boxConflict = true
 
@@ -41,7 +45,7 @@ internal class CameraCollection(
             val code = codes[index]
             when {
                 rawCodes[index] == null -> CameraCodeState.UNREAD
-                code == null || !seenInFrame.add(code) -> CameraCodeState.REJECTED
+                code == null || code in previousSetCodes || !seenInFrame.add(code) -> CameraCodeState.REJECTED
                 code == box -> CameraCodeState.READ
                 else -> {
                     val gtin = code.substring(2, 16)

@@ -87,11 +87,15 @@ internal class ScanFeedback(
 
     fun preview(selected: ScanVoice): Boolean = speak(selected, "Набор открыт. Набор собран. Дубль.")
 
-    fun play(signal: ScanSignal) {
+    fun play(signal: ScanSignal) = playSignal(signal, TextToSpeech.QUEUE_FLUSH)
+
+    fun playCamera(signal: ScanSignal) = playSignal(signal, TextToSpeech.QUEUE_ADD)
+
+    private fun playSignal(signal: ScanSignal, queueMode: Int) {
         when (signal) {
-            ScanSignal.OPENED -> play(ToneGenerator.TONE_PROP_BEEP, 90, signal.spoken)
-            ScanSignal.COMPLETED -> play(ToneGenerator.TONE_PROP_ACK, 350, signal.spoken)
-            ScanSignal.DUPLICATE -> play(ToneGenerator.TONE_PROP_NACK, 250, signal.spoken)
+            ScanSignal.OPENED -> play(ToneGenerator.TONE_PROP_BEEP, 90, signal.spoken, queueMode)
+            ScanSignal.COMPLETED -> play(ToneGenerator.TONE_PROP_ACK, 350, signal.spoken, queueMode)
+            ScanSignal.DUPLICATE -> play(ToneGenerator.TONE_PROP_NACK, 250, signal.spoken, queueMode)
         }
     }
 
@@ -101,20 +105,20 @@ internal class ScanFeedback(
     fun warnBeforeProfileDeletion() = play(ToneGenerator.TONE_PROP_BEEP2, 350,
         "Внимание. Выбранный профиль и его шаблон будут удалены.")
 
-    private fun play(tone: Int, durationMs: Int, text: String) {
+    private fun play(tone: Int, durationMs: Int, text: String, queueMode: Int = TextToSpeech.QUEUE_FLUSH) {
         if (!active) return
         if (soundEnabled) runCatching { tones?.startTone(tone, durationMs) }
-        if (voiceEnabled) speak(choice, text)
+        if (voiceEnabled) speak(choice, text, queueMode)
     }
 
-    private fun speak(selected: ScanVoice, text: String): Boolean {
+    private fun speak(selected: ScanVoice, text: String, queueMode: Int = TextToSpeech.QUEUE_FLUSH): Boolean {
         if (!active) return false
         val engine = speech ?: return false
         val russian = voice(selected) ?: return false
         return runCatching {
             if (engine.voice != russian && engine.setVoice(russian) != TextToSpeech.SUCCESS) return false
             val options = Bundle().apply { putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 0.8f) }
-            engine.speak(text, TextToSpeech.QUEUE_FLUSH, options, "scan-$selected") == TextToSpeech.SUCCESS
+            engine.speak(text, queueMode, options, "scan-$selected") == TextToSpeech.SUCCESS
         }.getOrDefault(false)
     }
 
