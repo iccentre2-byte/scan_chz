@@ -17,17 +17,14 @@ internal class CameraFrameDecoder {
 
         // Advance through overlapping crops, checking the centre and every quadrant without
         // holding up the preview for five additional full passes on any one frame.
-        val width = full.width() * 2 / 3
-        val height = full.height() * 2 / 3
         val index = regionIndex
-        regionIndex = (regionIndex + 1) % 5
-        val crop = Rect(if (index == 0) full.centerX() - width / 2 else if (index % 2 == 1) full.left else full.right - width,
-            if (index == 0) full.centerY() - height / 2 else if (index < 3) full.top else full.bottom - height, 0, 0)
-        crop.right = crop.left + width
-        crop.bottom = crop.top + height
+        regionIndex = (regionIndex + 1) % 10
+        val unread = detections.filter { it.decodedKey == null }
+        val candidate = if (index % 2 == 1 && unread.isNotEmpty()) unread[(index / 2) % unread.size] else null
+        val crop = if (candidate == null) scanRegion(full, index / 2) else candidateRegion(full, candidate, image.imageInfo.rotationDegrees)
         val (dx, dy) = rotatedCropOffset(full.left, full.top, full.right, full.bottom,
             crop.left, crop.top, crop.right, crop.bottom, image.imageInfo.rotationDegrees)
-        image.cropRect = crop
+        image.setCropRect(crop)
         try {
             for (candidate in read(image, detailReader)) {
                 for (i in candidate.corners.indices step 2) {
@@ -39,9 +36,32 @@ internal class CameraFrameDecoder {
                 else if (detections[match].decodedKey == null && candidate.decodedKey != null) detections[match] = candidate
             }
         } finally {
-            image.cropRect = full
+            image.setCropRect(full)
         }
         return detections
+    }
+
+    private fun scanRegion(full: Rect, index: Int): Rect {
+        val width = full.width() * 2 / 3
+        val height = full.height() * 2 / 3
+        val left = if (index == 0) full.centerX() - width / 2 else if (index % 2 == 1) full.left else full.right - width
+        val top = if (index == 0) full.centerY() - height / 2 else if (index < 3) full.top else full.bottom - height
+        return Rect(left, top, left + width, top + height)
+    }
+
+    private fun candidateRegion(full: Rect, candidate: CameraDetection, rotation: Int): Rect {
+        val x = candidate.centerX.toInt()
+        val y = candidate.centerY.toInt()
+        val (rawX, rawY) = when (rotation) {
+            90 -> (full.left + y) to (full.bottom - x)
+            180 -> (full.right - x) to (full.bottom - y)
+            270 -> (full.right - y) to (full.top + x)
+            else -> (full.left + x) to (full.top + y)
+        }
+        val side = (candidate.span * 4).toInt().coerceIn(240, minOf(full.width(), full.height()))
+        val left = (rawX - side / 2).coerceIn(full.left, full.right - side)
+        val top = (rawY - side / 2).coerceIn(full.top, full.bottom - side)
+        return Rect(left, top, left + side, top + side)
     }
 
     private fun read(image: ImageProxy, decoder: BarcodeReader) = decoder.read(image).mapNotNull { result ->

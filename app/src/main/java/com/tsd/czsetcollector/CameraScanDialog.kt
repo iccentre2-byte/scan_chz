@@ -296,11 +296,12 @@ internal class CameraScanDialog(
     private fun render() {
         val count = "${collection.count}/${collection.total}"
         if (binding.cameraCount.text != count) binding.cameraCount.text = count
-        binding.liveMode.text = when {
+        val modeLabel = when {
             !live -> "Тестовый режим · без записи"
             session.environment == "production" -> "Рабочий режим · реальный контур"
             else -> "Рабочий режим · песочница"
         }
+        if (binding.liveMode.text != modeLabel) binding.liveMode.text = modeLabel
         val complete = collection.isComplete
         val text = cameraError ?: saveError ?: when {
             collection.boxConflict -> "Замечена другая коробка. Оставьте один набор и начните заново."
