@@ -109,7 +109,7 @@ struct Profile: Codable, Equatable {
     var environmentLabel: String { environment == "sandbox" ? "Песочница" : "Реальный контур" }
 
     func validate() throws {
-        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, title.utf8.count <= 512 else {
+        guard !title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, title.utf16.count <= 512 else {
             throw SetError("Введите название шаблона.")
         }
         guard GS1.validINN(inn) else { throw SetError("Проверьте ИНН и контрольные цифры.") }
@@ -152,7 +152,7 @@ struct ProfileBackup: Codable {
         guard backup.profiles.count <= 1000,
               backup.profiles.isEmpty ? backup.selectedIndex == 0 : backup.profiles.indices.contains(backup.selectedIndex),
               backup.profiles.allSatisfy({
-                  $0.template.supportedShape && $0.title.utf8.count <= 512 && $0.inn.utf8.count <= 64 &&
+                  $0.template.supportedShape && $0.title.utf16.count <= 512 && $0.inn.utf8.count <= 64 &&
                       $0.pg.utf8.count <= 64 && $0.environment.utf8.count <= 64
               }) else {
             throw SetError("В копии неверный список профилей или состав.")
@@ -232,6 +232,7 @@ struct QueueEntry: Codable, Equatable, Identifiable {
     var detail = ""
     var documentID: String?
     var attempted = false
+    var helperPin: String?
 
     var id: String { job.id }
     var statusLabel: String {

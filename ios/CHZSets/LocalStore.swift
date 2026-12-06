@@ -71,6 +71,8 @@ final class SetStore: ObservableObject {
     func importProfiles(at url: URL) throws -> Int {
         let opened = url.startAccessingSecurityScopedResource()
         defer { if opened { url.stopAccessingSecurityScopedResource() } }
+        let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        guard size <= 16 * 1024 * 1024 else { throw SetError("Резервная копия слишком велика.") }
         let incoming = try ProfileBackup.decode(Data(contentsOf: url))
         var next = state
         var added = 0
@@ -142,6 +144,9 @@ final class SetStore: ObservableObject {
     func sync(_ id: String) async throws {
         guard activeRequest == nil, var item = state.queue.first(where: { $0.id == id }) else { return }
         guard let helper else { throw SetError("Сначала считайте QR подключения помощника ПК.") }
+        if let pin = item.helperPin, pin != helper.pin.lowercased() {
+            throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
+        }
         activeRequest = id
         defer { activeRequest = nil }
 
@@ -150,6 +155,7 @@ final class SetStore: ObservableObject {
         if item.status == "LOCAL_READY", !item.attempted {
             // Record the attempt on disk before transmitting. Restarting the app preserves the UUID.
             item.attempted = true
+            item.helperPin = helper.pin.lowercased()
             try replace(item)
             reply = try await client.upload(item.job)
         } else {

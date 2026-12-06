@@ -15,10 +15,24 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Verify profile interchange, collection and helper replies
+      - name: Verify profile interchange, collection and helper connection
         run: |
+          set -euo pipefail
           swiftc ios/CHZSets/Domain.swift ios/CHZSets/HelperClient.swift ios/Checks/main.swift -o "$RUNNER_TEMP/chz-checks"
-          "$RUNNER_TEMP/chz-checks"
+          python3 -m venv "$RUNNER_TEMP/chz-test-venv"
+          "$RUNNER_TEMP/chz-test-venv/bin/python" -m pip install -r companion_pc/requirements.txt
+          test_ip=10.231.0.5
+          sudo ifconfig lo0 alias "$test_ip" 255.255.255.255
+          "$RUNNER_TEMP/chz-test-venv/bin/python" ios/Checks/helper_fixture.py "$RUNNER_TEMP/chz-helper" "$test_ip" &
+          helper_pid=$!
+          trap 'kill "$helper_pid" 2>/dev/null || true; sudo ifconfig lo0 -alias "$test_ip"' EXIT
+          for attempt in {1..30}; do
+            test ! -f "$RUNNER_TEMP/chz-helper/pairing" || break
+            kill -0 "$helper_pid"
+            sleep 1
+          done
+          test -f "$RUNNER_TEMP/chz-helper/pairing"
+          "$RUNNER_TEMP/chz-checks" "$RUNNER_TEMP/chz-helper/pairing"
       - name: Build for iPhone
         run: |
           set -o pipefail

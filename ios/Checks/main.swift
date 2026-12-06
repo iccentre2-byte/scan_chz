@@ -59,3 +59,23 @@ response["children"] = [anotherPack]
 let mismatch = try JSONDecoder().decode(HelperReply.self, from: JSONSerialization.data(withJSONObject: response))
 precondition(!mismatch.matches(job))
 print("GS1, collection, profile interchange, helper QR and queue response checks passed.")
+
+if CommandLine.arguments.count == 2 {
+    let qrFile = URL(fileURLWithPath: CommandLine.arguments[1])
+    let fixture = try HelperConfig.readQR(String(contentsOf: qrFile, encoding: .utf8))
+    let client = try HelperClient(fixture)
+    try await client.ping()
+    let accepted = try await client.upload(job)
+    precondition(accepted.status == "WAITING_SIGNATURE")
+    let stored = try await client.status(job)
+    precondition(stored.job == accepted.job && stored.status == accepted.status)
+    let wrongPin = HelperConfig(url: fixture.url, key: fixture.key, pin: String(repeating: "0", count: 64))
+    do {
+        try await HelperClient(wrongPin).ping()
+        preconditionFailure("The client accepted a certificate with the wrong pin")
+    } catch let error as URLError {
+        precondition(error.code == .cancelled || error.code == .serverCertificateUntrusted ||
+            error.code == .secureConnectionFailed || error.code == .userAuthenticationRequired)
+    }
+    print("Local helper accepted the synthetic set and returned its status. A wrong certificate pin was rejected.")
+}
