@@ -58,8 +58,10 @@ internal class CameraScanDialog(
     private val onTestAssembled: () -> Unit,
     private val onSave: (CameraSession, List<String>) -> Result<CameraSession?>,
     private val onDismiss: () -> Unit,
+    private val onIdentifyBoxes: ((List<String>) -> Unit)? = null,
 ) {
     private val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
+    val identifyingBoxes get() = onIdentifyBoxes != null
     private val binding = ActivityCameraScanBinding.inflate(activity.layoutInflater)
     private val executor = Executors.newSingleThreadExecutor()
     private val stillExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(SHOTS_PER_SERIES))
@@ -141,6 +143,14 @@ internal class CameraScanDialog(
         binding.preview.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         binding.preview.scaleType = PreviewView.ScaleType.FIT_CENTER
         binding.cameraBack.setOnClickListener { dismiss() }
+        if (onIdentifyBoxes != null) {
+            binding.cameraTitle.text = "Удаление набора"
+            binding.cameraPhotoMode.visibility = View.GONE
+            binding.liveMode.visibility = View.GONE
+            binding.cameraCount.visibility = View.GONE
+            binding.cameraReset.visibility = View.GONE
+            binding.cameraStatus.text = "Наведите камеру на код коробки собранного набора."
+        }
         binding.cameraPhotoMode.isChecked = photoMode
         binding.cameraPhotoMode.setOnCheckedChangeListener { _, enabled ->
             if (enabled == photoMode) return@setOnCheckedChangeListener
@@ -593,6 +603,15 @@ internal class CameraScanDialog(
 
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
         val codes = visible.map { it.decodedKey } + earlierCodes
+        onIdentifyBoxes?.let { identify ->
+            binding.codeOverlay.update(visible.map {
+                it.copy(state = if (it.decodedKey == null) CameraCodeState.UNREAD else CameraCodeState.READ)
+            })
+            aimAtUnreadCode(visible)
+            val decoded = codes.filterNotNull()
+            if (decoded.isNotEmpty()) identify(decoded)
+            return
+        }
         if (collection.box == null && !collection.boxConflict && onCheckFirstProfile(codes)) return
         val wasOpen = collection.box != null
         val wasComplete = collection.isComplete
@@ -660,6 +679,11 @@ internal class CameraScanDialog(
     }
 
     private fun render() {
+        if (onIdentifyBoxes != null) {
+            binding.cameraSave.visibility = View.GONE
+            binding.cameraStatus.text = cameraError ?: "Наведите камеру на код коробки собранного набора."
+            return
+        }
         val count = "${collection.count}/${collection.total}"
         if (binding.cameraCount.text != count) binding.cameraCount.text = count
         val modeLabel = when {
