@@ -202,14 +202,22 @@ final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
         }
         append(UInt32(36 + 2 * totalSamples))
         wave.append(contentsOf: "WAVEfmt ".utf8)
-        append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
-        append(UInt32(rate)); append(UInt32(2 * rate)); append(UInt16(2)); append(UInt16(16))
+        append(UInt32(16))
+        append(UInt16(1))
+        append(UInt16(1))
+        append(UInt32(rate))
+        append(UInt32(2 * rate))
+        append(UInt16(2))
+        append(UInt16(16))
         wave.append(contentsOf: "data".utf8)
         append(UInt32(2 * totalSamples))
+        let phaseStep: Double = 2 * Double.pi * 1_350 / Double(rate)
         for sample in 0..<totalSamples {
-            let edge = max(0, min(1, Double(min(sample, soundSamples - sample)) / 80))
-            let tone = 9_000 * edge * sin(2 * .pi * 1_350 * Double(sample) / Double(rate))
-            append(Int16(tone))
+            let edgeSamples = max(0, min(80, min(sample, soundSamples - sample)))
+            let envelope = Double(edgeSamples) / 80.0
+            let sinusoid = sin(phaseStep * Double(sample))
+            let sampleValue = 9_000.0 * envelope * sinusoid
+            append(Int16(sampleValue))
         }
         return wave
     }()
@@ -334,8 +342,7 @@ struct SetCaptureView: View {
                 }
                 .padding().frame(maxWidth: .infinity, alignment: .leading)
                 .foregroundStyle(.black)
-                .background(collection.conflict || redFlash ? Color(red: 1, green: 0.38, blue: 0.38) :
-                    completed || collection.complete ? .green : collection.box != nil ? .yellow : Color(white: 0.90))
+                .background(indicatorColor)
             }
             .navigationTitle(profile.title)
             .navigationBarTitleDisplayMode(.inline)
@@ -377,6 +384,12 @@ struct SetCaptureView: View {
     private var canAutoSave: Bool {
         live && collection.complete && !commitFailed && !cameraUnavailable && confirmation == nil &&
             profilePrompt == nil && phase == .active
+    }
+
+    private var indicatorColor: Color {
+        if collection.conflict || redFlash { return Color(red: 1, green: 0.38, blue: 0.38) }
+        if completed || collection.complete { return .green }
+        return collection.box == nil ? Color(white: 0.90) : .yellow
     }
 
     private var guidance: String {

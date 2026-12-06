@@ -194,19 +194,19 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
     let unavailable: (String) -> Void
 
     func makeUIViewController(context: Context) -> Controller { Controller(self) }
-    func updateUIViewController(_ controller: Controller, context: Context) { controller.parent = self }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.input = self }
 
     @MainActor
     final class Controller: UIViewController {
-        var parent: PhotoSeriesCamera
+        var input: PhotoSeriesCamera
         private lazy var camera = PhotoSeriesCapture(onFrame: { [weak self] in self?.draw($0) },
-                                                    unavailable: { [weak self] in self?.parent.unavailable($0) })
+                                                    unavailable: { [weak self] in self?.input.unavailable($0) })
         private lazy var preview = AVCaptureVideoPreviewLayer(session: camera.session)
         private let overlays = CALayer()
         private var showing = false
         private var shownFrame: Int64 = 0
 
-        init(_ parent: PhotoSeriesCamera) { self.parent = parent; super.init(nibName: nil, bundle: nil) }
+        init(_ input: PhotoSeriesCamera) { self.input = input; super.init(nibName: nil, bundle: nil) }
         required init?(coder: NSCoder) { return nil }
 
         override func viewDidLoad() {
@@ -233,7 +233,7 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
                 let allowed = await AVCaptureDevice.requestAccess(for: .video)
                 guard let self, showing else { return }
                 if allowed { camera.start() }
-                else { parent.unavailable("Разрешите доступ к камере в настройках iPhone.") }
+                else { input.unavailable("Разрешите доступ к камере в настройках iPhone.") }
             }
         }
 
@@ -263,7 +263,7 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
             guard showing, frame.id > shownFrame else { return }
             shownFrame = frame.id
             orientPreview()
-            let marks = parent.mark(frame.codes.map(\.value))
+            let marks = input.mark(frame.codes.map(\.value))
             let fitted = AVMakeRect(aspectRatio: frame.size, insideRect: overlays.bounds)
             CATransaction.begin()
             CATransaction.setDisableActions(true)
