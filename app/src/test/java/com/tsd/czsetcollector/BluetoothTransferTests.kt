@@ -19,7 +19,8 @@ class BluetoothTransferTests {
         val before=Snapshot()
         val received=BluetoothTransfers.receive(before,transfer,1700000000200)
         assertEquals(emptyList<Job>(),before.jobs)
-        assertEquals(ready,received.jobs.single())
+        // The other terminal verifies its own delivery state. Older receivers still read the same payload.
+        assertEquals(ready.copy(transferStarted = null),received.jobs.single())
         assertNull(received.current)
         assertNull(SessionAccounting.active(received))
         assertEquals(received,QueueBackup.decode(QueueBackup.encode(received)))

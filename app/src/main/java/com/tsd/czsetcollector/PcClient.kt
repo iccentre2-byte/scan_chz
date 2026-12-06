@@ -74,8 +74,22 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return parseReply(read { transport.get("/v1/jobs/$id") }, id)
     }
 
+    fun confirmsAbsent(id: String): Boolean {
+        java.util.UUID.fromString(id)
+        return try {
+            parseReply(transport.get("/v1/jobs/$id"), id)
+            false
+        } catch (error: PcHttpException) {
+            if (error.code == 404 && error.detail == "Набор с этим UUID ещё не принят на ПК") true
+            else throw diagnostic(error)
+        } catch (error: Exception) {
+            throw diagnostic(error)
+        }
+    }
+
     fun upload(job: Job): Job {
-        val raw = try { transport.post("/v1/jobs", gson.toJson(job)) }
+        val payload = gson.toJsonTree(job).asJsonObject.apply { remove("transferStarted") }
+        val raw = try { transport.post("/v1/jobs", gson.toJson(payload)) }
         catch (error: IOException) {
             if (!PcHttpTransport.recoverable(error)) throw diagnostic(error)
             // A lost POST response may follow a durable enqueue. Never resend; look up this UUID.

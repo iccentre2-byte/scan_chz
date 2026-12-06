@@ -102,7 +102,7 @@ object CollectionScan {
             val gtin=code.substring(2,16);val expected=current.template.expected[gtin]?:0
             require(expected>0){"Этого GTIN нет в составе шаблона: $gtin"}
             require(current.children.count{it.substring(2,16)==gtin}<expected){"По GTIN $gtin уже набрано нужное количество"}
-            val changed=current.copy(children=(current.children+code).toMutableList())
+            val changed=current.copy(children=(current.children+code).toMutableList(), transferStarted=false)
             if(changed.children.size==changed.template.expected.values.sum()) {
                 changed.status="LOCAL_READY"
                 next=before.copy(current=null,jobs=(before.jobs+changed).toMutableList())

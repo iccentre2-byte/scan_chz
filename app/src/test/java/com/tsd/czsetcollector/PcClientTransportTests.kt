@@ -45,6 +45,16 @@ class PcClientTransportTests {
     @Before fun start() { server.start(InetAddress.getByName("127.0.0.1"), 0) }
     @After fun stop() { server.shutdown(); http.connectionPool.evictAll(); http.dispatcher.executorService.shutdownNow() }
 
+    @Test fun deletionRequiresTheHelpersExplicitMissingJobResponse() {
+        val job = job()
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"Набор с этим UUID ещё не принят на ПК"}"""))
+        server.enqueue(MockResponse().setBody(reply(job)))
+        server.enqueue(MockResponse().setResponseCode(404).setBody("""{"error":"Маршрут не найден"}"""))
+        assertTrue(client().confirmsAbsent(job.id))
+        assertFalse(client().confirmsAbsent(job.id))
+        assertThrows(IllegalStateException::class.java) { client().confirmsAbsent(job.id) }
+    }
+
     @Test fun interruptedGetBodyIsReadAgainOnFreshHttp11Connection() {
         val job = job(); val body = reply(job)
         server.enqueue(MockResponse().setBody(body).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))

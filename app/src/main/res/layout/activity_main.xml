@@ -15,6 +15,7 @@
                 <TextView android:id="@+id/tvProfileSummary" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Выберите сохранённый профиль" android:textSize="15sp" android:paddingTop="6dp" android:paddingBottom="6dp" />
                 <Button android:id="@+id/btnStartWork" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Начать работу" android:minHeight="48dp" />
                 <Button android:id="@+id/btnViewQueue" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Все наборы и история сессий" android:minHeight="48dp" />
+                <Button android:id="@+id/btnRemoveSetFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRefreshFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />
                 <Button android:id="@+id/btnEditProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Настроить профиль" android:minHeight="48dp" />
                 <Button android:id="@+id/btnNewProfile" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Создать новый профиль" android:minHeight="48dp" />
@@ -65,6 +66,7 @@
                 <Spinner android:id="@+id/spinnerSessionHistory" android:layout_width="match_parent" android:layout_height="48dp" android:visibility="gone" />
                 <TextView android:id="@+id/tvQueueSelection" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Текущая сессия" android:textSize="15sp" android:paddingTop="6dp" android:paddingBottom="6dp" />
                 <TextView android:id="@+id/tvTotalCompletedSets" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Готовых наборов: 0" android:textSize="14sp" android:paddingTop="7dp" android:paddingBottom="7dp" android:textIsSelectable="true" />
+                <Button android:id="@+id/btnRemoveSet" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
                 <Button android:id="@+id/btnSendDraft" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Передать наборы рабочего профиля на ПК" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRefresh" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />
                 <TextView android:id="@+id/tvNoSignature" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="На ПК проверьте состав и нажмите «Подписать и отправить в ЧЗ». Без подтверждения наборы остаются в очереди." android:textSize="14sp" android:paddingTop="7dp" android:paddingBottom="7dp" android:textIsSelectable="true" />
