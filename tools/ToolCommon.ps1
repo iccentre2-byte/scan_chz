@@ -31,7 +31,7 @@ function Get-ChzAdb {
     if(!(Test-Path -LiteralPath $adb)) {
         $found=Get-Command adb.exe -ErrorAction SilentlyContinue
         if($found){return $found.Source}
-        throw 'Bundled ADB not found. Extract the complete CHZ-1.3.12-Windows-Safe.zip first.'
+        throw 'Bundled ADB not found. Extract the complete CHZ-1.3.13-Windows-Safe.zip first.'
     }
     return $adb
 }

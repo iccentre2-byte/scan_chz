@@ -1,6 +1,7 @@
 package com.tsd.czsetcollector
 
 import android.graphics.Matrix
+import android.graphics.Bitmap
 import android.graphics.Rect
 import androidx.camera.core.ImageProxy
 import java.nio.ByteBuffer
@@ -51,6 +52,8 @@ internal object NativeDataMatrix {
     }
 
     private fun decodedText(bytes: ByteArray?) = bytes?.toString(Charsets.ISO_8859_1)?.trimStart('\u001d')
+
+    external fun copyLuminance(bitmap: Bitmap, buffer: ByteBuffer, left: Int, top: Int, width: Int, height: Int): Boolean
 
     private external fun readWindow(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, left: Int, top: Int,
         width: Int, height: Int, rotation: Int, detail: Boolean): Array<NativeMatrixResult>

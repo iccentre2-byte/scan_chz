@@ -69,6 +69,23 @@ class CameraCollectionTests {
         assertNull(collection.completeCodes())
     }
 
+    @Test fun combinesPacksScatteredAcrossFiveShotsAndCountsEachSerialOnce() {
+        val second = code(packGtin, 5)
+        val third = code(packGtin, 6)
+        val fourth = code(packGtin, 7)
+        val fifth = code(packGtin, 8)
+        val series = PhotoSeriesCodes()
+        series.record(listOf(pack))
+        series.record(listOf(pack, second))
+        series.record(listOf(third))
+        series.record(listOf(fourth, second))
+        val last = listOf(box, fifth, pack)
+        val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 5)), null, emptyList())
+        val result = collection.observe(last + series.record(last))
+        assertEquals(5, result.newPacks)
+        assertEquals(setOf(box, pack, second, third, fourth, fifth), collection.completeCodes()?.toSet())
+    }
+
     @Test fun completeBatchProducesOneJobAndLeavesExistingQueueUntouchedOnFailure() {
         val profile = OrganizationProfile("7707083893", template = Template(boxGtin, mapOf(packGtin to 1)))
         val before = SessionAccounting.begin(Snapshot(), profile, 1700000000000L)

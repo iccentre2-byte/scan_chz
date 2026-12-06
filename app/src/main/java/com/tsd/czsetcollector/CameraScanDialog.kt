@@ -35,9 +35,15 @@ import androidx.core.view.doOnLayout
 import androidx.lifecycle.Observer
 import com.tsd.czsetcollector.databinding.ActivityCameraScanBinding
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+
+private const val SHOTS_PER_SERIES = 5
+private const val SHOT_INTERVAL_MS = 333L
 
 @OptIn(markerClass = [TransformExperimental::class])
 internal class CameraScanDialog(
@@ -54,6 +60,10 @@ internal class CameraScanDialog(
     private val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
     private val binding = ActivityCameraScanBinding.inflate(activity.layoutInflater)
     private val executor = Executors.newSingleThreadExecutor()
+    private val stillExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(SHOTS_PER_SERIES))
+    private val stillDecoder = object : ThreadLocal<Pair<CameraStillFrame, CameraFrameDecoder>>() {
+        override fun initialValue() = CameraStillFrame() to CameraFrameDecoder()
+    }
     private val mainExecutor = ContextCompat.getMainExecutor(activity)
     private val transformFactory = ImageProxyTransformFactory().apply {
         isUsingCropRect = true
@@ -66,6 +76,7 @@ internal class CameraScanDialog(
     private var photoCapture: PhotoCapture? = null
     private var photoMode = savedState?.getBoolean("photoMode") ?: false
     private var photoProgress = 0
+    private var photoTiming: String? = null
     private val nextPhoto = Runnable { takePhoto() }
     private val streamObserver = Observer<PreviewView.StreamState> { schedulePhoto(220) }
     private val torchObserver = Observer<Int> { state ->
@@ -94,16 +105,22 @@ internal class CameraScanDialog(
     private var searchingSince = 0L
     private var triedCenter = false
     @Volatile private var scanGeneration = 0
-    private class PhotoCapture(val useCase: ImageCapture, val decoder: CameraFrameDecoder) {
-        val stillFrame = CameraStillFrame()
-        var series = PhotoSeriesCodes()
-        var shots = 0
-        var generation = -1
+    private class PhotoCapture(val useCase: ImageCapture) {
+        var series: PhotoBurst? = null
         var inFlight = false
         var failures = 0
         var initialFocusRequested = false
         var focusRequest = 0
         var waitForFocusUntil = 0L
+    }
+
+    private class PhotoBurst(val generation: Int, val startedAt: Long) {
+        val frames = arrayOfNulls<List<CameraDetection>>(SHOTS_PER_SERIES)
+        var requested = 0
+        var processed = 0
+        var captured = 0
+        var nextShotAt = startedAt
+        var lastCaptureAt = startedAt
     }
     private val autoSave = Runnable {
         autoSavePending = false
@@ -220,7 +237,7 @@ internal class CameraScanDialog(
             .setResolutionSelector(resolution(2560, 1920)).build().also(group::addUseCase)
         val still = if (!photoMode) null else ImageCapture.Builder()
             .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-            .setResolutionSelector(resolution(3264, 2448)).build().also(group::addUseCase)
+            .setResolutionSelector(resolution(2048, 1536)).build().also(group::addUseCase)
         val bound = try {
             cameraProvider.bindToLifecycle(activity, selector, group.build())
         } catch (_: Exception) {
@@ -231,7 +248,7 @@ internal class CameraScanDialog(
         camera = bound
         preview = cameraPreview
         analysis = analyzer
-        photoCapture = still?.let { PhotoCapture(it, decoder) }
+        photoCapture = still?.let(::PhotoCapture)
         cameraError = null
         previousTarget = null
         focusedTarget = null
@@ -243,6 +260,7 @@ internal class CameraScanDialog(
         autoZoomed = false
         manualZoom = false
         photoProgress = 0
+        photoTiming = null
         cameraPreview.setSurfaceProvider(binding.preview.surfaceProvider)
         analyzer?.let { source -> source.setAnalyzer(executor) { analyze(it, decoder, source) } }
         connectControls(bound)
@@ -266,10 +284,13 @@ internal class CameraScanDialog(
     private fun schedulePhoto(delay: Long = 120) {
         binding.root.removeCallbacks(nextPhoto)
         val photo = photoCapture ?: return
+        val series = photo.series
         if (!closed && !photo.inFlight && cameraError == null && saveError == null &&
             !collection.isComplete && !collection.boxConflict &&
+            (series == null || series.requested < SHOTS_PER_SERIES) &&
             binding.preview.previewStreamState.value == PreviewView.StreamState.STREAMING) {
-            binding.root.postDelayed(nextPhoto, delay)
+            val untilNext = (series?.nextShotAt ?: 0) - SystemClock.elapsedRealtime()
+            binding.root.postDelayed(nextPhoto, maxOf(delay, untilNext))
         }
     }
 
@@ -279,6 +300,8 @@ internal class CameraScanDialog(
             collection.isComplete || collection.boxConflict ||
             binding.preview.previewStreamState.value != PreviewView.StreamState.STREAMING) return
         if (dialog.window?.decorView?.hasWindowFocus() != true) {
+            photo.series = null
+            photoProgress = 0
             schedulePhoto(250)
             return
         }
@@ -286,69 +309,111 @@ internal class CameraScanDialog(
             photo.initialFocusRequested = true
             camera?.let { focusAt(it, binding.preview.width / 2f, binding.preview.height / 2f, .25f) }
         }
-        val focusDelay = photo.waitForFocusUntil - SystemClock.elapsedRealtime()
-        if (focusDelay > 0) {
+        val now = SystemClock.elapsedRealtime()
+        val focusDelay = photo.waitForFocusUntil - now
+        if (photo.series == null && focusDelay > 0) {
             schedulePhoto(focusDelay)
             return
         }
         val generation = scanGeneration
-        if (photo.generation != generation || photo.shots == 3) {
-            photo.generation = generation
-            photo.series = PhotoSeriesCodes()
-            photo.shots = 0
-        }
+        val series = photo.series?.takeIf { it.generation == generation }
+            ?: PhotoBurst(generation, now).also {
+                photo.series = it
+                photoProgress = 0
+                render()
+            }
+        val index = series.requested++
+        series.nextShotAt = now + SHOT_INTERVAL_MS
         photo.inFlight = true
         photo.useCase.takePicture(mainExecutor, object : ImageCapture.OnImageCapturedCallback() {
             override fun onCaptureSuccess(image: ImageProxy) {
-                if (closed || photoCapture !== photo || generation != scanGeneration) {
+                val capturedAt = SystemClock.elapsedRealtime()
+                val shot = try {
+                    if (isCurrentPhoto(photo, series)) runCatching {
+                        transformFactory.getOutputTransform(image) to CameraStillFrame.Shot(image)
+                    }.getOrNull() else null
+                } finally {
                     image.close()
-                    if (photoCapture === photo) {
-                        photo.inFlight = false
-                        schedulePhoto()
-                    }
-                    return
                 }
-                executor.execute {
-                    val result = runCatching {
-                        transformFactory.getOutputTransform(image) to photo.stillFrame.read(image, photo.decoder)
-                    }
-                    image.close()
-                    mainExecutor.execute { finishPhoto(photo, generation, result.getOrNull()) }
-                }
+                deliverPhoto(photo, series, index, shot, capturedAt)
             }
 
             override fun onError(exception: ImageCaptureException) {
-                finishPhoto(photo, generation, null)
+                deliverPhoto(photo, series, index, null, SystemClock.elapsedRealtime())
             }
         })
     }
 
-    private fun finishPhoto(photo: PhotoCapture, generation: Int, result: Pair<OutputTransform, List<CameraDetection>>?) {
-        if (closed || photoCapture !== photo) return
+    private fun isCurrentPhoto(photo: PhotoCapture, series: PhotoBurst) =
+        !closed && photoCapture === photo && photo.series === series &&
+            series.generation == scanGeneration && dialog.window?.decorView?.hasWindowFocus() == true
+
+    private fun discardPhoto(photo: PhotoCapture, series: PhotoBurst) {
+        if (photoCapture !== photo || photo.series !== series) return
+        photo.series = null
+        photoProgress = 0
+        schedulePhoto(250)
+    }
+
+    private fun deliverPhoto(photo: PhotoCapture, series: PhotoBurst, index: Int,
+                             shot: Pair<OutputTransform, CameraStillFrame.Shot>?, capturedAt: Long) {
+        if (photoCapture !== photo) return
         photo.inFlight = false
-        if (generation != scanGeneration || dialog.window?.decorView?.hasWindowFocus() != true) {
-            photo.generation = -1
+        if (!isCurrentPhoto(photo, series)) {
+            discardPhoto(photo, series)
             schedulePhoto()
             return
         }
-        val visible = result?.let { (source, detections) -> visibleCodes(source, detections) }
-        if (visible == null) {
+        if (shot == null) {
+            finishPhoto(photo, series, index, null)
+        } else {
+            photoProgress = ++series.captured
+            series.lastCaptureAt = capturedAt
+            if (series.captured == SHOTS_PER_SERIES) {
+                photoTiming = "Съёмка ${seconds(capturedAt - series.startedAt)} · распознаю…"
+            }
+            render()
+            try {
+                stillExecutor.execute {
+                    val result = if (series.generation == scanGeneration) runCatching {
+                        val (frame, reader) = checkNotNull(stillDecoder.get())
+                        shot.first to frame.read(shot.second, reader, index)
+                    }.getOrNull() else null
+                    mainExecutor.execute { finishPhoto(photo, series, index, result) }
+                }
+            } catch (_: RejectedExecutionException) {
+                finishPhoto(photo, series, index, null)
+            }
+        }
+        if (photo.series === series) schedulePhoto(0)
+    }
+
+    private fun finishPhoto(photo: PhotoCapture, series: PhotoBurst, index: Int,
+                            result: Pair<OutputTransform, List<CameraDetection>>?) {
+        if (!isCurrentPhoto(photo, series)) {
+            discardPhoto(photo, series)
+            return
+        }
+        series.frames[index] = result?.let { (source, detections) -> visibleCodes(source, detections) }
+        if (++series.processed < SHOTS_PER_SERIES) return
+        photo.series = null
+        val frames = series.frames.filterNotNull()
+        if (frames.isEmpty()) {
             if (++photo.failures >= 3) fallBackFromPhotos() else schedulePhoto(250)
             return
         }
         photo.failures = 0
-        val previous = photo.series.record(visible.map { it.decodedKey })
-        photoProgress = ++photo.shots
-        if (photo.shots == 3) {
-            displayFrame(visible, previous)
-            schedulePhoto(500)
-        } else {
-            binding.codeOverlay.update(visible)
-            aimAtUnreadCode(visible, allowZoom = false)
-            render()
-            schedulePhoto()
-        }
+        val codes = PhotoSeriesCodes()
+        frames.dropLast(1).forEach { frame -> codes.record(frame.map { it.decodedKey }) }
+        val last = frames.last()
+        val previous = codes.record(last.map { it.decodedKey })
+        val captureTime = series.lastCaptureAt - series.startedAt
+        photoTiming = "Съёмка ${seconds(captureTime)} · результат за ${seconds(SystemClock.elapsedRealtime() - series.startedAt)}"
+        displayFrame(last, previous)
+        schedulePhoto(maxOf(0, series.nextShotAt - SystemClock.elapsedRealtime()))
     }
+
+    private fun seconds(ms: Long) = String.format(Locale("ru", "RU"), "%.1f с", ms / 1000.0)
 
     private fun connectControls(bound: Camera) {
         binding.torch.isEnabled = bound.cameraInfo.hasFlashUnit()
@@ -578,8 +643,12 @@ internal class CameraScanDialog(
             else -> "Рабочий режим · песочница"
         }
         if (binding.liveMode.text != modeLabel) binding.liveMode.text = modeLabel
-        val photoLabel = if (photoMode && photoProgress > 0) "Серия снимков · $photoProgress/3" else "Серия снимков"
+        val photoLabel = if (photoMode && photoProgress > 0) {
+            "Серия снимков · $photoProgress/$SHOTS_PER_SERIES"
+        } else "Серия снимков"
         if (binding.cameraPhotoMode.text != photoLabel) binding.cameraPhotoMode.text = photoLabel
+        binding.cameraPhotoTiming.visibility = if (photoMode && photoTiming != null) View.VISIBLE else View.GONE
+        if (binding.cameraPhotoTiming.text != photoTiming) binding.cameraPhotoTiming.text = photoTiming.orEmpty()
         val complete = collection.isComplete
         val text = cameraError ?: saveError ?: when {
             collection.boxConflict -> "Замечена другая коробка. Оставьте один набор и начните заново."
@@ -607,6 +676,7 @@ internal class CameraScanDialog(
         binding.preview.previewStreamState.removeObserver(streamObserver)
         detachCamera()
         executor.shutdown()
+        stillExecutor.shutdown()
     }
 
     private fun detachCamera() {
