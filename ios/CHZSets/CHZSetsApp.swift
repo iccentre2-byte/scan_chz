@@ -340,6 +340,7 @@ private struct HelperView: View {
     @AppStorage("voiceFeedback") private var voice = true
     @AppStorage("voiceGender") private var voiceGender = "male"
     @AppStorage("packBeeps") private var packBeeps = true
+    @StateObject private var feedback = ScanFeedback()
     @State private var scanning = false
     @State private var notice: String?
 
@@ -358,6 +359,12 @@ private struct HelperView: View {
                         Text("Мужской").tag("male")
                         Text("Женский").tag("female")
                     }.disabled(!voice)
+                    Button("Прослушать голос", systemImage: "speaker.wave.2") { feedback.preview(gender: voiceGender) }
+                        .disabled(!voice || (voiceGender == "female" && !ScanFeedback.hasFemaleVoice))
+                    if voice && voiceGender == "female" && !ScanFeedback.hasFemaleVoice {
+                        Text("Женский русский голос можно загрузить в настройках синтеза речи iPhone.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Toggle("Звук новой пачки", isOn: $packBeeps)
                 }
             }

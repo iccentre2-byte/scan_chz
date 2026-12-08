@@ -24,15 +24,20 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
     private let decoding = DispatchQueue(label: "chz.photo.recognition", qos: .userInitiated, attributes: .concurrent)
     private let onFrame: @MainActor (Frame) -> Void
     private let unavailable: @MainActor (String) -> Void
+    private let torchUnavailable: @MainActor () -> Void
     private var timer: DispatchSourceTimer?
     private var device: AVCaptureDevice?
     private var pending: [Int64] = []
     private var results: [Int64: CaptureResult] = [:]
     private var manualZoom = false
+    private var wantsTorch = false
+    private var torchIsOn = false
 
-    init(onFrame: @escaping @MainActor (Frame) -> Void, unavailable: @escaping @MainActor (String) -> Void) {
+    init(onFrame: @escaping @MainActor (Frame) -> Void, unavailable: @escaping @MainActor (String) -> Void,
+         torchUnavailable: @escaping @MainActor () -> Void) {
         self.onFrame = onFrame
         self.unavailable = unavailable
+        self.torchUnavailable = torchUnavailable
         super.init()
     }
 
@@ -42,6 +47,7 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
             do {
                 if device == nil { try configure() }
                 session.startRunning()
+                if wantsTorch { applyTorch() }
                 let timer = DispatchSource.makeTimerSource(queue: cameraQueue)
                 timer.schedule(deadline: .now(), repeating: .milliseconds(333), leeway: .milliseconds(30))
                 timer.setEventHandler { [weak self] in self?.capture() }
@@ -59,7 +65,26 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
             timer = nil
             pending.removeAll()
             results.removeAll()
+            wantsTorch = false
+            if torchIsOn { applyTorch() }
             if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    func updateTorch(_ enabled: Bool) {
+        cameraQueue.async { [self] in
+            guard wantsTorch != enabled || torchIsOn != enabled else { return }
+            wantsTorch = enabled
+            if session.isRunning { applyTorch() }
+        }
+    }
+
+    private func applyTorch() {
+        if let device, CameraLight.set(wantsTorch, on: device) {
+            torchIsOn = wantsTorch
+        } else if wantsTorch {
+            wantsTorch = false
+            DispatchQueue.main.async { self.torchUnavailable() }
         }
     }
 
@@ -87,7 +112,7 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
     }
 
     private func configure() throws {
-        guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
+        guard let camera = CameraLight.rearCamera else {
             throw SetError("Задняя камера недоступна.")
         }
         let input = try AVCaptureDeviceInput(device: camera)
@@ -198,15 +223,19 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
 struct PhotoSeriesCamera: UIViewControllerRepresentable {
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
+    let torchEnabled: Bool
+    let torchUnavailable: () -> Void
 
     func makeUIViewController(context: Context) -> Controller { Controller(self) }
-    func updateUIViewController(_ controller: Controller, context: Context) { controller.input = self }
+    func updateUIViewController(_ controller: Controller, context: Context) { controller.update(self) }
+    static func dismantleUIViewController(_ controller: Controller, coordinator: Void) { controller.stop() }
 
     @MainActor
     final class Controller: UIViewController {
         var input: PhotoSeriesCamera
         private lazy var camera = PhotoSeriesCapture(onFrame: { [weak self] in self?.draw($0) },
-                                                    unavailable: { [weak self] in self?.input.unavailable($0) })
+                                                    unavailable: { [weak self] in self?.input.unavailable($0) },
+                                                    torchUnavailable: { [weak self] in self?.input.torchUnavailable() })
         private lazy var preview = AVCaptureVideoPreviewLayer(session: camera.session)
         private let overlays = CALayer()
         private var showing = false
@@ -214,6 +243,12 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
 
         init(_ input: PhotoSeriesCamera) { self.input = input; super.init(nibName: nil, bundle: nil) }
         required init?(coder: NSCoder) { return nil }
+
+        func update(_ updated: PhotoSeriesCamera) {
+            let change = input.torchEnabled != updated.torchEnabled
+            input = updated
+            if change { camera.updateTorch(updated.torchEnabled) }
+        }
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -238,13 +273,20 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
             Task { [weak self] in
                 let allowed = await AVCaptureDevice.requestAccess(for: .video)
                 guard let self, showing else { return }
-                if allowed { camera.start() }
+                if allowed {
+                    camera.updateTorch(input.torchEnabled)
+                    camera.start()
+                }
                 else { input.unavailable("Разрешите доступ к камере в настройках iPhone.") }
             }
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            stop()
+        }
+
+        func stop() {
             showing = false
             camera.stop()
         }
