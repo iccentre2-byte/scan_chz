@@ -4,11 +4,92 @@ import UIKit
 import Vision
 import VisionKit
 
-struct CodeCamera: UIViewControllerRepresentable {
+enum CameraLight {
+    static var rearCamera: AVCaptureDevice? {
+        AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)
+    }
+
+    static func set(_ enabled: Bool, on camera: AVCaptureDevice) -> Bool {
+        let mode: AVCaptureDevice.TorchMode = enabled ? .on : .off
+        guard camera.hasTorch, camera.isTorchModeSupported(mode) else { return false }
+        guard camera.torchMode != mode else { return true }
+        guard !enabled || camera.isTorchAvailable else { return false }
+        do {
+            try camera.lockForConfiguration()
+            defer { camera.unlockForConfiguration() }
+            camera.torchMode = mode
+            return camera.torchMode == mode
+        } catch { return false }
+    }
+}
+
+struct CodeCamera: View {
+    @Environment(\.scenePhase) private var phase
+    let types: [VNBarcodeSymbology]
+    let multiple: Bool
+    var photoMode = false
+    let mark: ([String?]) -> [CodeMark]
+    let unavailable: (String) -> Void
+    @State private var torchEnabled = false
+    @State private var torchError = false
+
+    var body: some View {
+        Group {
+            if photoMode {
+                PhotoSeriesCamera(mark: mark, unavailable: unavailable, torchEnabled: torchEnabled,
+                                  torchUnavailable: reportTorchUnavailable)
+            } else {
+                LiveCodeCamera(types: types, multiple: multiple, mark: mark, unavailable: unavailable,
+                               torchEnabled: torchEnabled, torchUnavailable: reportTorchUnavailable)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if CameraLight.rearCamera?.hasTorch == true {
+                VStack(alignment: .trailing, spacing: 6) {
+                    Button {
+                        torchError = false
+                        torchEnabled.toggle()
+                    } label: {
+                        Label("Фонарик", systemImage: torchEnabled ? "flashlight.on.fill" : "flashlight.off.fill")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(torchEnabled ? .yellow : .white)
+                            .padding(.horizontal, 12)
+                            .frame(minHeight: 44)
+                            .background(.black.opacity(0.72), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(torchEnabled ? "Включён" : "Выключен")
+                    if torchError {
+                        Text("Камера не смогла включить фонарик.")
+                            .font(.caption).foregroundStyle(.white)
+                            .padding(8).background(.black.opacity(0.8), in: RoundedRectangle(cornerRadius: 6))
+                    }
+                }.padding(10)
+            }
+        }
+        .onChange(of: photoMode) { resetTorch() }
+        .onChange(of: phase) { if phase != .active { resetTorch() } }
+    }
+
+    private func resetTorch() {
+        torchEnabled = false
+        torchError = false
+    }
+
+    private func reportTorchUnavailable() {
+        guard torchEnabled else { return }
+        torchEnabled = false
+        torchError = true
+    }
+}
+
+private struct LiveCodeCamera: UIViewControllerRepresentable {
     let types: [VNBarcodeSymbology]
     let multiple: Bool
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
+    let torchEnabled: Bool
+    let torchUnavailable: () -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -23,17 +104,24 @@ struct CodeCamera: UIViewControllerRepresentable {
             host.scanner = scanner
         }
         host.coordinator = context.coordinator
+        host.updateTorch(torchEnabled)
         return host
     }
 
-    func updateUIViewController(_ host: Host, context: Context) { context.coordinator.parent = self }
+    func updateUIViewController(_ host: Host, context: Context) {
+        context.coordinator.parent = self
+        host.updateTorch(torchEnabled)
+    }
 
-    static func dismantleUIViewController(_ host: Host, coordinator: Coordinator) { host.scanner?.stopScanning() }
+    static func dismantleUIViewController(_ host: Host, coordinator: Coordinator) { host.stop() }
 
     @MainActor
     final class Host: UIViewController {
         var scanner: DataScannerViewController?
         weak var coordinator: Coordinator?
+        private let camera = CameraLight.rearCamera
+        private var wantsTorch = false
+        private var torchIsOn = false
 
         override func viewDidLoad() {
             super.viewDidLoad()
@@ -64,23 +152,50 @@ struct CodeCamera: UIViewControllerRepresentable {
                     self.coordinator?.parent.unavailable("Разрешите доступ к камере в настройках iPhone.")
                     return
                 }
-                do { try scanner.startScanning() }
+                do {
+                    try scanner.startScanning()
+                    if self.wantsTorch { self.applyTorch() }
+                }
                 catch { self.coordinator?.parent.unavailable("Не удалось открыть камеру.") }
             }
         }
 
         override func viewWillDisappear(_ animated: Bool) {
             super.viewWillDisappear(animated)
+            stop()
+        }
+
+        func updateTorch(_ enabled: Bool) {
+            guard wantsTorch != enabled else { return }
+            wantsTorch = enabled
+            if scanner?.isScanning == true { applyTorch() }
+        }
+
+        private func applyTorch() {
+            guard let camera, CameraLight.set(wantsTorch, on: camera) else {
+                if wantsTorch {
+                    wantsTorch = false
+                    DispatchQueue.main.async { [weak self] in self?.coordinator?.parent.torchUnavailable() }
+                }
+                return
+            }
+            torchIsOn = wantsTorch
+        }
+
+        func stop() {
+            wantsTorch = false
+            if torchIsOn, let camera { _ = CameraLight.set(false, on: camera) }
+            torchIsOn = false
             scanner?.stopScanning()
         }
     }
 
     @MainActor
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
-        var parent: CodeCamera
+        var parent: LiveCodeCamera
         private var layers: [UUID: CAShapeLayer] = [:]
 
-        init(_ parent: CodeCamera) { self.parent = parent }
+        init(_ parent: LiveCodeCamera) { self.parent = parent }
 
         func dataScanner(_ dataScanner: DataScannerViewController, didAdd addedItems: [RecognizedItem],
                          allItems: [RecognizedItem]) { draw(allItems, on: dataScanner) }
@@ -188,8 +303,26 @@ struct QRInput: View {
 
 @MainActor
 final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    enum Phrase: String {
+        case opened, assembled, closed
+
+        var message: String {
+            switch self {
+            case .opened: return "Набор открыт"
+            case .assembled: return "Набор собран"
+            case .closed: return "Набор закрыт"
+            }
+        }
+
+        var maleClip: URL? {
+            Bundle.main.url(forResource: "ru-male-\(rawValue)", withExtension: "wav", subdirectory: "VoicePrompts")
+        }
+    }
+
     private let speech = AVSpeechSynthesizer()
-    private var player: AVAudioPlayer?
+    private var beepPlayer: AVAudioPlayer?
+    private var voicePlayer: AVAudioPlayer?
+    private var voiceQueue: [URL] = []
     private var pendingBeeps = 0
     private static let beep: Data = {
         let rate = 16_000
@@ -222,34 +355,65 @@ final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
         return wave
     }()
 
-    func say(_ message: String, gender: String) {
-        let wanted: AVSpeechSynthesisVoiceGender = gender == "female" ? .female : .male
-        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "ru-RU" }
-        guard let voice = voices.first(where: { $0.gender == wanted }) ?? AVSpeechSynthesisVoice(language: "ru-RU") else { return }
-        if speech.isSpeaking { speech.stopSpeaking(at: .immediate) }
-        let line = AVSpeechUtterance(string: message)
+    private static func russianVoice(_ gender: AVSpeechSynthesisVoiceGender) -> AVSpeechSynthesisVoice? {
+        AVSpeechSynthesisVoice.speechVoices().first {
+            $0.gender == gender && $0.language.lowercased().hasPrefix("ru-")
+        }
+    }
+
+    static var hasFemaleVoice: Bool { russianVoice(.female) != nil }
+
+    func preview(gender: String) {
+        speech.stopSpeaking(at: .immediate)
+        voicePlayer?.stop()
+        voicePlayer = nil
+        voiceQueue.removeAll()
+        say(.opened, gender: gender)
+    }
+
+    func say(_ phrase: Phrase, gender: String) {
+        if gender != "female", let clip = phrase.maleClip {
+            voiceQueue.append(clip)
+            if voicePlayer == nil { playNextVoice() }
+            return
+        }
+        guard let voice = Self.russianVoice(gender == "female" ? .female : .male) else { return }
+        let line = AVSpeechUtterance(string: phrase.message)
         line.voice = voice
         speech.speak(line)
+    }
+
+    private func playNextVoice() {
+        voicePlayer = nil
+        while !voiceQueue.isEmpty {
+            guard let audio = try? AVAudioPlayer(contentsOf: voiceQueue.removeFirst()) else { continue }
+            audio.delegate = self
+            if audio.play() { voicePlayer = audio; return }
+        }
     }
 
     func acceptedPacks(_ count: Int) {
         guard count > 0 else { return }
         pendingBeeps += count
-        if player == nil { playPending() }
+        if beepPlayer == nil { playPending() }
     }
 
     private func playPending() {
-        player = nil
+        beepPlayer = nil
         guard pendingBeeps > 0, let tone = try? AVAudioPlayer(data: Self.beep) else { return }
         tone.numberOfLoops = pendingBeeps - 1
         pendingBeeps = 0
         tone.delegate = self
-        player = tone
-        if !tone.play() { player = nil }
+        beepPlayer = tone
+        if !tone.play() { beepPlayer = nil }
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor [weak self] in self?.playPending() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if player === beepPlayer { playPending() }
+            if player === voicePlayer { playNextVoice() }
+        }
     }
 }
 
@@ -299,13 +463,7 @@ struct SetCaptureView: View {
                     Text("Серия снимков").tag(true)
                 }.pickerStyle(.segmented).padding(.horizontal).padding(.bottom, 8)
                 .onChange(of: photoMode) { cameraUnavailable = false; message = nil }
-                Group {
-                    if photoMode {
-                        PhotoSeriesCamera(mark: process, unavailable: cameraError)
-                    } else {
-                        CodeCamera(types: [.dataMatrix], multiple: true, mark: process, unavailable: cameraError)
-                    }
-                }
+                CodeCamera(types: [.dataMatrix], multiple: true, photoMode: photoMode, mark: process, unavailable: cameraError)
                 .confirmationDialog("Сменить профиль по коду коробки?", isPresented: Binding(
                     get: { profilePrompt != nil }, set: { if !$0 { profilePrompt = nil } }
                 ), titleVisibility: .visible, presenting: profilePrompt) { prompt in
@@ -440,12 +598,12 @@ struct SetCaptureView: View {
         if next.box != collection.box || next.children != collection.children || next.conflict != collection.conflict {
             if !next.conflict && next.box != nil && collection.box == nil {
                 checkedFirstBox = true
-                say("Набор открыт")
+                say(.opened)
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 completed = false
             }
             if packBeeps { feedback.acceptedPacks(next.children.count - collection.children.count) }
-            if !live && !collection.complete && next.complete { say("Набор собран") }
+            if !live && !collection.complete && next.complete { say(.assembled) }
             collection = next
         }
         return marks
@@ -462,7 +620,7 @@ struct SetCaptureView: View {
             used.formUnion(collection.children)
             reset()
             completed = true
-            if live { say("Набор закрыт") }
+            if live { say(.closed) }
             UINotificationFeedbackGenerator().notificationOccurred(.success)
         } catch {
             commitFailed = true
@@ -494,7 +652,7 @@ struct SetCaptureView: View {
         self.message = message
     }
 
-    private func say(_ text: String) {
-        if voiceEnabled { feedback.say(text, gender: voiceGender) }
+    private func say(_ phrase: ScanFeedback.Phrase) {
+        if voiceEnabled { feedback.say(phrase, gender: voiceGender) }
     }
 }

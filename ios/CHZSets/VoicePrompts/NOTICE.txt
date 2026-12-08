@@ -1,0 +1,15 @@
+Russian scan prompts generated with Piper using the ru_RU-dmitri-medium model.
+The app contains only the three generated speech clips. It does not contain the synthesis engine or the trained model.
+
+Model card (revision 7e394cbe8861b97c4b4bccbae60f2ce57dcd916f):
+https://huggingface.co/rhasspy/piper-voices/blob/7e394cbe8861b97c4b4bccbae60f2ce57dcd916f/ru/ru_RU/dmitri/medium/MODEL_CARD
+
+Russian source data: Open Home Foundation Voice Datasets, CC0.
+https://github.com/OHF-Voice/voice-datasets
+
+The base model uses speaker 92 (Cori Samuel) of the Hi-Fi Multi-Speaker English TTS Dataset by
+Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, CC BY 4.0.
+https://www.openslr.org/109/
+https://creativecommons.org/licenses/by/4.0/
+
+The recordings are newly generated Russian phrases for this application.
