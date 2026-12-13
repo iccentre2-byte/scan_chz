@@ -220,6 +220,7 @@ private struct QueueView: View {
     @State private var removing = false
     @State private var scanningHelper = false
     @State private var pairingEntries: [String] = []
+    @State private var pairingUpload = false
     @State private var transferStatus: String?
     @State private var showingCatalog = false
 
@@ -242,7 +243,7 @@ private struct QueueView: View {
         scoped.filter { $0.archived == showArchive }
     }
 
-    private var ready: [QueueEntry] { visible.filter(\.canRemove) }
+    private var ready: [QueueEntry] { visible.filter { $0.status == "LOCAL_READY" } }
 
     private var transferBlocked: Bool {
         bulkRunning || store.activeRequest != nil || store.storageIssue != nil
@@ -279,9 +280,13 @@ private struct QueueView: View {
                     Text("Наборов: \(scoped.count) · в списке: \(visible.count)").font(.subheadline)
                     if !showArchive {
                         Button("Передать готовые из списка на ПК") {
-                            requestTransfer(ready.reversed().map(\.id))
+                            requestTransfer(ready.reversed().map(\.id), upload: true)
                         }
                         .disabled(transferBlocked || ready.isEmpty)
+                        Button("Обновить статусы списка") {
+                            requestTransfer(visible.filter { !$0.canRemove }.map(\.id), upload: false)
+                        }
+                        .disabled(transferBlocked || !visible.contains(where: { !$0.canRemove }))
                         if bulkRunning {
                             ProgressView(transferStatus ?? "Связь с помощником…")
                         } else if let transferStatus {
@@ -300,13 +305,6 @@ private struct QueueView: View {
                             .font(.caption).foregroundStyle(.secondary)
                         if let id = entry.documentID { Text("Документ \(id)").font(.caption).textSelection(.enabled) }
                         if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(.secondary) }
-                        if !showArchive {
-                            Button(entry.canRemove ? "Передать на ПК" : "Обновить статус") {
-                                requestTransfer([entry.id])
-                            }
-                            .disabled(transferBlocked)
-                            .buttonStyle(.bordered)
-                        }
                     }
                     .padding(.vertical, 5)
                     }
@@ -324,7 +322,7 @@ private struct QueueView: View {
             .sheet(isPresented: $scanningHelper, onDismiss: { pairingEntries = [] }) {
                 QRInput(title: "QR помощника", types: [.qr]) { value in
                     _ = try HelperConfig.readQR(value)
-                    transfer(pairingEntries, pairingCode: value)
+                    transfer(pairingEntries, upload: pairingUpload, pairingCode: value)
                 }
             }
             .sheet(isPresented: $showingCatalog) { SharedCatalogView() }
@@ -332,34 +330,37 @@ private struct QueueView: View {
         }
     }
 
-    private func requestTransfer(_ ids: [String]) {
+    private func requestTransfer(_ ids: [String], upload: Bool) {
         guard !transferBlocked, !ids.isEmpty else { return }
         if store.helper == nil {
             transferStatus = nil
             pairingEntries = ids
+            pairingUpload = upload
             scanningHelper = true
         } else {
-            transfer(ids)
+            transfer(ids, upload: upload)
         }
     }
 
-    private func transfer(_ ids: [String], pairingCode: String? = nil) {
+    private func transfer(_ ids: [String], upload: Bool, pairingCode: String? = nil) {
         guard !transferBlocked, !ids.isEmpty else { return }
         bulkRunning = true
-        transferStatus = pairingCode == nil ? nil : "Подключаю помощника…"
+        transferStatus = pairingCode == nil ? "Проверяю очередь…" : "Подключаю помощника…"
         Task {
             defer { bulkRunning = false }
-            var completed = 0
             do {
                 if let pairingCode { try await store.pair(pairingCode) }
-                for id in ids {
-                    transferStatus = ids.count == 1 ? "Связь с помощником…" : "Передано на ПК: \(completed) из \(ids.count)"
-                    try await store.sync(id)
-                    completed += 1
+                let result = try await store.syncQueue(ids, upload: upload) { processed in
+                    transferStatus = "Проверено наборов: \(processed) из \(ids.count)"
                 }
-                transferStatus = ids.count == 1 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+                var summary = ["Подтверждено на ПК: \(result.confirmed) из \(ids.count)."]
+                if result.ready > 0 { summary.append("Готовы к передаче: \(result.ready).") }
+                if result.failed > 0 { summary.append("Получены ошибки: \(result.failed).") }
+                if result.deferred > 0 { summary.append("Ожидают проверки: \(result.deferred).") }
+                if let error = result.firstError { summary.append(error) }
+                transferStatus = summary.joined(separator: " ")
             } catch {
-                transferStatus = ids.count == 1 || completed == 0 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+                transferStatus = nil
                 notice = error.localizedDescription
             }
         }

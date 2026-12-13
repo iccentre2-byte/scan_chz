@@ -6,6 +6,14 @@ struct SavedProfile: Codable, Equatable, Identifiable {
     var value: Profile
 }
 
+struct QueueBatchResult {
+    var confirmed = 0
+    var ready = 0
+    var failed = 0
+    var deferred = 0
+    var firstError: String?
+}
+
 private struct LocalState: Codable {
     var profiles: [SavedProfile] = []
     var queue: [QueueEntry] = []
@@ -219,7 +227,7 @@ final class SetStore: ObservableObject {
     }
 
     func publishCatalog(force: Bool = false) async {
-        guard let helper, storageIssue == nil, !catalogPushing,
+        guard let helper, storageIssue == nil, !catalogPushing, activeRequest == nil,
               force || Date() >= catalogRetry else { return }
         var items = queue.map { row in
             CatalogRecord(id: row.id, environment: row.job.environment, inn: row.job.inn,
@@ -242,36 +250,84 @@ final class SetStore: ObservableObject {
         }
     }
 
-    func sync(_ id: String) async throws {
+    func syncQueue(_ ids: [String], upload: Bool, progress: (Int) -> Void) async throws -> QueueBatchResult {
         guard activeRequest == nil else { throw SetError("Дождитесь ответа помощника.") }
-        guard var item = state.queue.first(where: { $0.id == id }) else {
-            throw SetError("Запись очереди отсутствует.")
-        }
+        if let storageIssue { throw SetError(storageIssue) }
         guard let helper else { throw SetError("Сначала считайте QR подключения помощника ПК.") }
-        if let pin = item.helperPin, pin != helper.pin.lowercased() {
-            throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
-        }
-        activeRequest = id
+        activeRequest = "queue"
         defer { activeRequest = nil }
 
         let client = try HelperClient(helper)
-        let reply: HelperReply
-        if item.canRemove {
-            // Record the attempt on disk before transmitting. Restarting the app preserves the UUID.
-            item.attempted = true
-            item.helperPin = helper.pin.lowercased()
-            try replace(item)
-            reply = try await client.upload(item.job)
-        } else {
+        var result = QueueBatchResult()
+        var consecutiveConnectionErrors = 0
+        for (index, id) in ids.enumerated() {
+            try Task.checkCancellation()
             do {
-                reply = try await client.status(item.job)
+                if try await syncJob(id, upload: upload, client: client, pin: helper.pin.lowercased()) {
+                    result.confirmed += 1
+                } else { result.ready += 1 }
+                consecutiveConnectionErrors = 0
+            } catch {
+                try Task.checkCancellation()
+                result.failed += 1
+                if result.firstError == nil { result.firstError = error.localizedDescription }
+                let http = (error as? HelperHTTPError)?.code ?? 0
+                if (error as? URLError).map(HelperClient.connectionInterrupted) == true || http >= 500 {
+                    consecutiveConnectionErrors += 1
+                } else { consecutiveConnectionErrors = 0 }
+                if [401, 403].contains(http) || consecutiveConnectionErrors >= 2 {
+                    result.deferred = ids.count - index - 1
+                    progress(index + 1)
+                    break
+                }
+            }
+            progress(index + 1)
+        }
+        return result
+    }
+
+    private func syncJob(_ id: String, upload: Bool, client: HelperClient, pin: String) async throws -> Bool {
+        guard var item = state.queue.first(where: { $0.id == id }) else { throw SetError("Запись очереди отсутствует.") }
+        if let helperPin = item.helperPin, helperPin != pin {
+            throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
+        }
+        if !item.canRemove {
+            do {
+                let reply = try await client.status(item.job)
+                try commitReply(reply, for: item)
+                return true
             } catch let error as HelperHTTPError where error.jobMissing && item.status == "LOCAL_READY" {
                 item.attempted = false
                 item.helperPin = nil
                 try replace(item)
-                throw SetError("В очереди этого ПК набора нет. Его можно передать ещё раз.")
             }
         }
+        guard upload, item.canRemove else { return false }
+        // Persist the attempt and keep the same UUID if the helper has to look up a lost response.
+        item.attempted = true
+        item.helperPin = pin
+        try replace(item)
+        do {
+            let reply = try await client.upload(item.job)
+            try commitReply(reply, for: item)
+            return true
+        } catch let error as HelperHTTPError where error.jobMissing {
+            // The helper explicitly reported that this UUID was absent. The same UUID is idempotent.
+            do {
+                let reply = try await client.upload(item.job)
+                try commitReply(reply, for: item)
+                return true
+            } catch let retry as HelperHTTPError where retry.jobMissing {
+                item.attempted = false
+                item.helperPin = nil
+                try replace(item)
+                return false
+            }
+        }
+    }
+
+    private func commitReply(_ reply: HelperReply, for original: QueueEntry) throws {
+        var item = original
         item.status = reply.status
         item.detail = reply.detail
         item.documentID = reply.documentId

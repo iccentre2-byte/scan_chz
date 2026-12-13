@@ -142,6 +142,12 @@ if CommandLine.arguments.count == 2 {
     precondition(accepted.status == "WAITING_SIGNATURE")
     let stored = try await client.status(job)
     precondition(stored.job == accepted.job && stored.status == accepted.status)
+    let local = CatalogRecord(id: neighborJob.id, environment: neighborJob.environment, inn: neighborJob.inn,
+                              status: "LOCAL_READY", setCode: neighborJob.setCode, children: neighborJob.children, documentId: nil)
+    try await client.publishCatalog(device: UUID().uuidString, label: "iPhone fixture", items: [local])
+    let catalog = try await client.readCatalog(codes: [job.setCode, neighborJob.setCode], cursor: nil)
+    precondition(catalog.items.contains { $0.id == accepted.job.id && $0.status == "WAITING_SIGNATURE" })
+    precondition(catalog.items.contains { $0.id == local.id && $0.sources == ["iPhone fixture"] })
     let wrongPin = HelperConfig(url: fixture.url, key: fixture.key, pin: String(repeating: "0", count: 64))
     do {
         try await HelperClient(wrongPin).ping()
@@ -150,5 +156,5 @@ if CommandLine.arguments.count == 2 {
         precondition(error.code == .cancelled || error.code == .serverCertificateUntrusted ||
             error.code == .secureConnectionFailed || error.code == .userAuthenticationRequired)
     }
-    print("Local helper accepted the synthetic set and returned its status. A wrong certificate pin was rejected.")
+    print("The client recovered a lost upload response. Shared catalog and certificate rejection checks passed.")
 }

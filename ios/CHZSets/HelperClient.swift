@@ -210,17 +210,29 @@ final class HelperClient {
 
     func status(_ job: SetJob) async throws -> HelperReply {
         guard UUID(uuidString: job.id) != nil else { throw SetError("Некорректный номер набора.") }
-        return try checked(await request("/v1/jobs/" + job.id), job)
+        let path = "/v1/jobs/" + job.id
+        do { return try checked(await request(path), job) }
+        catch let error as URLError where Self.connectionInterrupted(error) {
+            return try checked(await request(path), job)
+        }
     }
 
     func upload(_ job: SetJob) async throws -> HelperReply {
         let body = try JSONEncoder().encode(job)
         do {
             return try checked(await request("/v1/jobs", body: body), job)
-        } catch let error as URLError where [.timedOut, .networkConnectionLost, .cannotConnectToHost].contains(error.code) {
-            // The POST may already have committed; use a read-only request with the original UUID.
+        } catch let error as URLError where Self.connectionInterrupted(error) {
+            return try await status(job)
+        } catch is DecodingError {
+            return try await status(job)
+        } catch let error as HelperHTTPError where error.code >= 500 {
             return try await status(job)
         }
+    }
+
+    static func connectionInterrupted(_ error: URLError) -> Bool {
+        [.timedOut, .networkConnectionLost, .cannotConnectToHost, .cannotFindHost, .notConnectedToInternet,
+         .badServerResponse, .cannotParseResponse, .cannotDecodeRawData, .cannotDecodeContentData].contains(error.code)
     }
 
     func publishCatalog(device: String, label: String, items: [CatalogRecord]) async throws {
