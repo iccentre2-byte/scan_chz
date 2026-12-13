@@ -45,8 +45,14 @@ private struct ProfilesView: View {
     @State private var removing: SavedProfile?
     @State private var imports = false
     @State private var exports = false
+    @State private var networkProfiles = false
     @State private var document: ScanDocument?
     @State private var notice: String?
+    private let installedVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
+    @State private var checkedAtLaunch = false
+    @State private var checkingUpdate = false
+    @State private var newestVersion: IOSReleaseVersion?
+    @State private var updateStatus: String?
 
     private var selected: SavedProfile? {
         store.profiles.first { $0.id.uuidString == selectedID } ?? store.profiles.first
@@ -98,12 +104,20 @@ private struct ProfilesView: View {
                         Button("Импорт профилей", systemImage: "square.and.arrow.down") { imports = true }
                         Button("Экспорт профилей", systemImage: "square.and.arrow.up") { export() }
                             .disabled(store.profiles.isEmpty)
+                        Button("Сетевые копии профилей", systemImage: "icloud") { networkProfiles = true }
                     } label: { Label("Управление профилями", systemImage: "ellipsis.circle") }
                     .disabled(store.storageIssue != nil)
                 }
+                updateSection
             }
             .navigationTitle("ЧЗ: Наборы")
+            .task {
+                guard !checkedAtLaunch else { return }
+                checkedAtLaunch = true
+                await checkUpdate(showStatus: false)
+            }
             .sheet(item: $editing) { ProfileEditor(profile: $0) }
+            .sheet(isPresented: $networkProfiles) { NetworkProfilesView(selectedID: selected?.id) }
             .fullScreenCover(item: $scanning) { saved in
                 SetCaptureView(profile: saved.value) { profile in
                     if let match = store.profiles.first(where: { $0.value == profile }) {
@@ -144,9 +158,41 @@ private struct ProfilesView: View {
 
     private func export() {
         do {
-            document = ScanDocument(try store.exportProfiles())
+            document = ScanDocument(try store.exportProfiles(selectedID: selected?.id))
             exports = true
         } catch { notice = error.localizedDescription }
+    }
+    private var updateSection: some View {
+        Section("Обновление") {
+            if !installedVersion.isEmpty { LabeledContent("Версия приложения", value: installedVersion) }
+            Button("Проверить обновление на GitHub", systemImage: "arrow.clockwise") {
+                Task { await checkUpdate(showStatus: true) }
+            }
+            .disabled(checkingUpdate)
+            if checkingUpdate { ProgressView("Проверяю…") }
+            if let newest = newestVersion {
+                Link(destination: newest.releaseURL) {
+                    Label("Открыть версию \(newest) на GitHub", systemImage: "arrow.down.circle")
+                }
+                Text("Обновление устанавливается через Xcode на Mac.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if let updateStatus { Text(updateStatus).font(.footnote).foregroundStyle(.secondary) }
+        }
+    }
+
+    @MainActor private func checkUpdate(showStatus: Bool) async {
+        guard !checkingUpdate, let installed = IOSReleaseVersion(installedVersion) else { return }
+        checkingUpdate = true
+        updateStatus = nil
+        defer { checkingUpdate = false }
+        do {
+            let version = try await IOSReleaseCheck.fetch()
+            newestVersion = version > installed ? version : nil
+            if showStatus && newestVersion == nil { updateStatus = "Установлена актуальная версия." }
+        } catch {
+            if showStatus { updateStatus = "Не удалось проверить обновление. Проверьте интернет и повторите." }
+        }
     }
 }
 

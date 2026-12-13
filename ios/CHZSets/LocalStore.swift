@@ -88,8 +88,13 @@ final class SetStore: ObservableObject {
         let opened = url.startAccessingSecurityScopedResource()
         defer { if opened { url.stopAccessingSecurityScopedResource() } }
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size <= 16 * 1024 * 1024 else { throw SetError("Резервная копия слишком велика.") }
-        let incoming = try ProfileBackup.decode(Data(contentsOf: url))
+        guard size <= ProfileBackup.maximumBytes else { throw SetError("Резервная копия слишком велика.") }
+        return try importProfiles(data: Data(contentsOf: url))
+    }
+
+    func importProfiles(data: Data) throws -> Int {
+        if let storageIssue { throw SetError(storageIssue) }
+        let incoming = try ProfileBackup.decode(data)
         var next = state
         var added = 0
         for var profile in incoming.profiles {
@@ -114,13 +119,14 @@ final class SetStore: ObservableObject {
             added += 1
         }
         guard next.profiles.count <= 1000 else { throw SetError("Слишком много профилей после импорта.") }
-        try commit(next)
+        if added > 0 { try commit(next) }
         return added
     }
 
-    func exportProfiles() throws -> Data {
+    func exportProfiles(selectedID: UUID? = nil) throws -> Data {
         if let storageIssue { throw SetError(storageIssue) }
-        return try ProfileBackup(profiles: state.profiles.map(\.value), selectedIndex: 0).encode()
+        let index = state.profiles.firstIndex { $0.id == selectedID } ?? 0
+        return try ProfileBackup(profiles: state.profiles.map(\.value), selectedIndex: index).encode()
     }
 
     func usedCodes(in environment: String) -> Set<String> {

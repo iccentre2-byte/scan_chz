@@ -18,7 +18,7 @@ jobs:
       - name: Verify profile interchange, collection and helper connection
         run: |
           set -euo pipefail
-          swiftc ios/CHZSets/Domain.swift ios/CHZSets/HelperClient.swift ios/Checks/main.swift -o "$RUNNER_TEMP/chz-checks"
+          swiftc ios/CHZSets/Domain.swift ios/CHZSets/HelperClient.swift ios/CHZSets/ReleaseCheck.swift ios/Checks/main.swift -o "$RUNNER_TEMP/chz-checks"
           python3 -m venv "$RUNNER_TEMP/chz-test-venv"
           "$RUNNER_TEMP/chz-test-venv/bin/python" -m pip install -r companion_pc/requirements.txt
           test_ip=10.231.0.5
@@ -39,7 +39,7 @@ jobs:
           xcodebuild -project ios/CHZSets.xcodeproj -target CHZSets -configuration Debug \
             -sdk iphoneos ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/chz-iphone" build
           bundle="$RUNNER_TEMP/chz-iphone/CHZSets.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$bundle/Info.plist")" = '0.1.2'
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$bundle/Info.plist")" = '0.1.3'
           test "$(xcrun lipo -archs "$bundle/CHZSets")" = 'arm64'
           for phrase in opened assembled closed; do
             afinfo "$bundle/VoicePrompts/ru-male-$phrase.wav" > /dev/null
