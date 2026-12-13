@@ -157,7 +157,7 @@ struct HelperHTTPError: LocalizedError {
     }
 }
 
-struct CatalogRecord: Codable, Equatable, Identifiable {
+struct CatalogRecord: Codable, Equatable, Identifiable, Sendable {
     let id: String
     let environment: String
     let inn: String
@@ -174,6 +174,54 @@ struct CatalogPage: Decodable {
     let items: [CatalogRecord]
     let cursor: String?
     let searched: [String]
+    var revision: String? = nil
+    var total: Int? = nil
+    var devices: [CatalogSource]? = nil
+    var unchanged: Bool? = nil
+    var changed: Bool? = nil
+}
+
+struct CatalogSource: Codable, Identifiable, Sendable {
+    let id: String
+    let label: String
+    let updated: Double
+    let count: Int
+}
+
+struct CatalogSnapshot: Codable, Sendable {
+    let helperPin: String
+    let revision: String
+    let downloadedAt: Date
+    var devices: [CatalogSource]
+    let entries: [CatalogRecord]
+    var format = 1
+
+    func search(_ input: [String], cursor: String?) throws -> CatalogPage {
+        var codes: [String] = []
+        for raw in input {
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "␝", with: "\u{1d}")
+            if text.isEmpty { continue }
+            if text.utf8.count == 13 && text.utf8.allSatisfy({ (33...126).contains($0) }) {
+                if !codes.contains(text) { codes.append(text) }
+            } else if let code = GS1.unit(text) {
+                if !codes.contains(code) { codes.append(code) }
+            } else { throw SetError("Проверьте Data Matrix или серийный номер пачки.") }
+        }
+        let targets = Set(codes)
+        var found: [CatalogRecord] = []
+        for var entry in entries where cursor.map({ entry.id > $0 }) ?? true {
+            if !targets.isEmpty {
+                let keys = Set(([entry.setCode] + entry.children).flatMap { [$0, String($0.dropFirst(18))] })
+                let matches = codes.filter(keys.contains)
+                guard !matches.isEmpty else { continue }
+                entry.matchedCodes = matches
+            }
+            found.append(entry)
+            if found.count == 26 { break }
+        }
+        let next = found.count > 25 ? found[24].id : nil
+        return CatalogPage(items: Array(found.prefix(25)), cursor: next, searched: codes)
+    }
 }
 
 final class HelperClient {
@@ -266,6 +314,50 @@ final class HelperClient {
         let body = try JSONEncoder().encode(Query(codes: codes, cursor: cursor))
         let data = try await request("/v1/catalog/read", body: body)
         return try JSONDecoder().decode(CatalogPage.self, from: data)
+    }
+
+    func downloadCatalog(previous: CatalogSnapshot?) async throws -> CatalogSnapshot {
+        struct Query: Encodable {
+            let cursor: String?, revision: String?, knownRevision: String?
+            let snapshot = true
+        }
+        func fetch(_ cursor: String?, _ revision: String?, _ known: String?) async throws -> CatalogPage {
+            let body = try JSONEncoder().encode(Query(cursor: cursor, revision: revision, knownRevision: known))
+            let data = try await request("/v1/catalog/read", body: body)
+            return try JSONDecoder().decode(CatalogPage.self, from: data)
+        }
+        let previous = previous.flatMap { $0.helperPin == config.pin.lowercased() ? $0 : nil }
+        let first = try await fetch(nil, nil, previous?.revision)
+        guard let revision = first.revision, revision.range(of: "^[a-f0-9]{32}$", options: .regularExpression) != nil else {
+            throw SetError("Для локальной копии обновите помощник до версии 1.3.7.")
+        }
+        guard let devices = first.devices else { throw SetError("Помощник не прислал список источников.") }
+        if first.unchanged == true {
+            guard var saved = previous, saved.revision == revision else { throw SetError("ПК вернул неизвестную версию общей базы.") }
+            saved.devices = devices
+            return saved
+        }
+        guard let count = first.total, (0...100_000).contains(count) else { throw SetError("Неверный размер общей базы.") }
+        var entries: [CatalogRecord] = []
+        entries.reserveCapacity(count)
+        var page = first
+        var lastID = ""
+        while true {
+            guard page.changed != true && page.revision == revision else {
+                throw SetError("База на ПК изменилась во время загрузки. Повторю синхронизацию.")
+            }
+            for entry in page.items {
+                guard entry.id > lastID, entries.count < count else { throw SetError("Порядок записей общей базы нарушен.") }
+                entries.append(entry)
+                lastID = entry.id
+            }
+            guard let next = page.cursor else { break }
+            guard next == page.items.last?.id, entries.count < count else { throw SetError("Не удалось прочитать все страницы базы.") }
+            page = try await fetch(next, revision, nil)
+        }
+        guard entries.count == count else { throw SetError("Полная копия не получена. Сохранена прежняя база.") }
+        return CatalogSnapshot(helperPin: config.pin.lowercased(), revision: revision, downloadedAt: Date(),
+                               devices: devices, entries: entries)
     }
 
     private func checked(_ data: Data, _ job: SetJob) throws -> HelperReply {

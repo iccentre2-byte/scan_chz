@@ -4,7 +4,7 @@ import unittest
 import uuid
 
 from test_core import job, cis, SET_GTIN, A, Store, ValidationError
-from catalog import Catalog, PAGE_SIZE
+from catalog import Catalog, PAGE_SIZE, SNAPSHOT_PAGE_SIZE
 
 
 class CatalogTests(unittest.TestCase):
@@ -56,3 +56,23 @@ class CatalogTests(unittest.TestCase):
         self.assertIsNone(second['cursor'])
         actual = [row['id'] for row in page['items'] + second['items']]
         self.assertEqual(actual, sorted(row['id'] for row in records))
+
+    def test_full_snapshot_rejects_mixed_revisions_and_recovers(self):
+        entries = [dict(job(), status='LOCAL_READY') for _ in range(SNAPSHOT_PAGE_SIZE + 3)]
+        self.publish(entries)
+        first = self.catalog.read({'snapshot': True})
+        self.assertEqual(first['total'], len(entries))
+        self.assertEqual(first['devices'][0]['count'], len(entries))
+        self.publish(entries)
+        unchanged = self.catalog.read({'snapshot': True, 'knownRevision': first['revision']})
+        self.assertTrue(unchanged['unchanged'])
+        received = job()
+        self.store.enqueue(received)
+        interrupted = self.catalog.read({'snapshot': True, 'cursor': first['cursor'], 'revision': first['revision']})
+        self.assertTrue(interrupted['changed'])
+        current = self.catalog.read({'snapshot': True})
+        page = self.catalog.read({'snapshot': True, 'cursor': current['cursor'], 'revision': current['revision']})
+        self.assertEqual(current['total'], len(current['items'] + page['items']))
+        self.assertIsNone(page['cursor'])
+        self.store.change(received['id'], 'VERIFIED', document_id='verified-doc')
+        self.assertNotEqual(self.catalog.read({'snapshot': True})['revision'], current['revision'])

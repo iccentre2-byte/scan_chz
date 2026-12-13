@@ -8,6 +8,8 @@ from core import HOSTS, STATES, STATUS_RU, ValidationError, dumps, normalize_cod
 
 
 PAGE_SIZE = 25
+SNAPSHOT_PAGE_SIZE = 120
+SNAPSHOT_PAGE_BYTES = 1_300_000
 PUBLISH_SIZE = 200
 LOCAL_STATUS = {'COLLECTING': 'Набор собирается', 'LOCAL_READY': 'Собран на устройстве'}
 
@@ -52,6 +54,22 @@ class Catalog:
                     source TEXT NOT NULL, generation TEXT NOT NULL, id TEXT NOT NULL, payload TEXT NOT NULL,
                     PRIMARY KEY(source,generation,id));
                 CREATE INDEX IF NOT EXISTS catalog_set_id ON catalog_sets(id);
+                CREATE TABLE IF NOT EXISTS catalog_revision(id INTEGER PRIMARY KEY, token TEXT NOT NULL);
+                INSERT OR IGNORE INTO catalog_revision VALUES(1, lower(hex(randomblob(16))));
+                CREATE TRIGGER IF NOT EXISTS catalog_job_added AFTER INSERT ON jobs BEGIN
+                    UPDATE catalog_revision SET token=lower(hex(randomblob(16))) WHERE id=1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS catalog_job_removed AFTER DELETE ON jobs BEGIN
+                    UPDATE catalog_revision SET token=lower(hex(randomblob(16))) WHERE id=1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS catalog_job_changed AFTER UPDATE OF state,payload,document_id ON jobs
+                WHEN OLD.state IS NOT NEW.state OR OLD.payload IS NOT NEW.payload OR OLD.document_id IS NOT NEW.document_id BEGIN
+                    UPDATE catalog_revision SET token=lower(hex(randomblob(16))) WHERE id=1;
+                END;
+                CREATE TRIGGER IF NOT EXISTS catalog_source_changed AFTER UPDATE OF live,label ON catalog_sources
+                WHEN OLD.live IS NOT NEW.live OR OLD.label IS NOT NEW.label BEGIN
+                    UPDATE catalog_revision SET token=lower(hex(randomblob(16))) WHERE id=1;
+                END;
             ''')
 
     def publish(self, request):
@@ -83,12 +101,22 @@ class Catalog:
                               ON CONFLICT(source,generation,id) DO UPDATE SET payload=excluded.payload''',
                            [(device, generation, record['id'], dumps(record)) for record in clean])
             if last:
+                previous = source['live'] if source else None
+                if previous and self.unchanged(db, device, previous, generation):
+                    generation = previous
                 db.execute('UPDATE catalog_sources SET label=?,live=?,pending=NULL,next_part=0,updated=? WHERE id=?',
                            (label.strip(), generation, time.time(), device))
                 db.execute('DELETE FROM catalog_sets WHERE source=? AND generation<>?', (device, generation))
             else:
                 db.execute('UPDATE catalog_sources SET next_part=? WHERE id=?', (part + 1, device))
         return dict(part=part, complete=last)
+
+    @staticmethod
+    def unchanged(db, device, old, new):
+        compare = '''SELECT EXISTS(SELECT id,payload FROM catalog_sets WHERE source=? AND generation=?
+                                  EXCEPT SELECT id,payload FROM catalog_sets WHERE source=? AND generation=?)'''
+        return not (db.execute(compare, (device, old, device, new)).fetchone()[0] or
+                    db.execute(compare, (device, new, device, old)).fetchone()[0])
 
     def read(self, request):
         if not isinstance(request, dict):
@@ -101,6 +129,10 @@ class Catalog:
         values = [value.strip().replace('␝', '\x1d') for value in raw if value.strip()]
         codes = list(dict.fromkeys(value if re.fullmatch(r'[!-~]{13}', value) else normalize_code(value)
                                    for value in values))
+        snapshot = request.get('snapshot') is True
+        known, expected = request.get('knownRevision'), request.get('revision')
+        if snapshot and (codes or bool(after) != (expected is not None) or (after and known is not None)):
+            raise ValidationError('Неверный запрос полной копии')
         # The same UUID can appear on several devices and in the signing queue. Use PC status first.
         sql = '''WITH available(id,payload) AS (
                      SELECT id,payload FROM jobs WHERE id>?
@@ -123,14 +155,29 @@ class Catalog:
         if predicates:
             sql += ' WHERE ' + ' OR '.join(predicates)
         sql += ' ORDER BY id LIMIT ?'
-        params.append(PAGE_SIZE + 1)
+        limit = SNAPSHOT_PAGE_SIZE if snapshot else PAGE_SIZE
+        params.append(limit + 1)
         with self.store.connect() as db:
             db.execute('BEGIN')
+            metadata = {}
+            if snapshot:
+                revision = db.execute('SELECT token FROM catalog_revision WHERE id=1').fetchone()[0]
+                metadata = dict(revision=revision)
+                if not after:
+                    metadata['devices'] = [dict(row) for row in db.execute('''SELECT d.id,d.label,d.updated,count(s.id) AS count
+                        FROM catalog_sources d LEFT JOIN catalog_sets s ON s.source=d.id AND s.generation=d.live
+                        WHERE d.live IS NOT NULL GROUP BY d.id ORDER BY d.label,d.id''')]
+                    if known == revision:
+                        return dict(metadata, items=[], cursor=None, searched=[], unchanged=True)
+                    metadata['total'] = db.execute('''SELECT count(*) FROM (SELECT id FROM jobs UNION
+                        SELECT s.id FROM catalog_sets s JOIN catalog_sources d ON d.id=s.source AND d.live=s.generation)''').fetchone()[0]
+                elif expected != revision:
+                    return dict(metadata, items=[], cursor=None, searched=[], changed=True)
             ids = [row['id'] for row in db.execute(sql, params)]
-            cursor = ids[PAGE_SIZE - 1] if len(ids) > PAGE_SIZE else None
-            ids = ids[:PAGE_SIZE]
+            cursor = ids[limit - 1] if len(ids) > limit else None
+            ids = ids[:limit]
             if not ids:
-                return dict(items=[], cursor=None, searched=codes)
+                return dict(metadata, items=[], cursor=None, searched=codes)
             args = ','.join('?' for _ in ids)
             found = {}
             for row in db.execute(f'SELECT * FROM jobs WHERE id IN ({args})', ids):
@@ -143,12 +190,19 @@ class Catalog:
                 if row['label'] not in sources:
                     sources.append(row['label'])
         results = []
+        used = 0
         for ident in ids:
             record, sources = found[ident]
             entry = {key: record.get(key) for key in ('id', 'environment', 'inn', 'status', 'setCode', 'children', 'documentId')}
             status = entry['status']
             normalized = [entry['setCode']] + entry['children']
             matches = [code for code in codes if any(code in (value, value[18:]) for value in normalized)]
-            results.append(dict(entry, sources=sources, matchedCodes=matches,
-                                statusRu=STATUS_RU.get(status, LOCAL_STATUS.get(status, status))))
-        return dict(items=results, cursor=cursor, searched=codes)
+            result = dict(entry, sources=sources, matchedCodes=matches,
+                          statusRu=STATUS_RU.get(status, LOCAL_STATUS.get(status, status)))
+            if snapshot:
+                used += len(dumps(result).encode('utf-8')) + 1
+                if results and used > SNAPSHOT_PAGE_BYTES:
+                    cursor = results[-1]['id']
+                    break
+            results.append(result)
+        return dict(metadata, items=results, cursor=cursor, searched=codes)
