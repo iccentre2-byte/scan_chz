@@ -48,6 +48,8 @@ class MainActivity:AppCompatActivity() {
     private var selected=0
     private var halted=false
     private var networkBusy=false
+    private var updateBusy = false
+    private var pendingUpdate: VerifiedUpdate? = null
     private val statusReads=StatusReadRotation()
     private var maintenance=false
     private var pairMode=false
@@ -59,6 +61,7 @@ class MainActivity:AppCompatActivity() {
     private var profileActionsOpen=false
     private var editingIndex:Int?=null
     private var editorScanTarget:GtinInput?=null
+    private var profileCameraTarget: Pair<GtinInput, String>? = null
     private val scanEcho=ScanEchoGuard()
     private var scanFeedback:ScanFeedback?=null
     private var scanResult=""
@@ -82,6 +85,43 @@ class MainActivity:AppCompatActivity() {
     private val deleteCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openDeleteCamera()
         else toast("Разрешите доступ к камере в настройках Android.")
+    }
+    private val profileCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) b.root.post { openProfileCamera() }
+        else {
+            profileCameraTarget = null
+            toast("Разрешите доступ к камере в настройках Android.")
+        }
+    }
+    private val updateSourceSettings = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        val update = pendingUpdate
+        pendingUpdate = null
+        if (update != null) b.root.post {
+            if (canInstallFromApp()) attempt { installVerifiedUpdate(update) }
+            else {
+                update.file.delete()
+                toast("Android ещё не разрешил установку из приложения.")
+            }
+        }
+    }
+    private val saveProfilesToDocument = registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        if (uri != null) attempt {
+            check(work.profile == null && !editorOpen && !halted) { "Сначала закройте редактор и выйдите к профилям." }
+            val data = readStoredProfiles()
+            val encoded = ProfileBackup.encode(data)
+            scope.launch {
+                try {
+                    withContext(Dispatchers.IO) {
+                        val output = contentResolver.openOutputStream(uri, "wt")
+                            ?: error("Хранилище не открыло файл для записи.")
+                        output.use { it.write(encoded.toByteArray(Charsets.UTF_8)) }
+                        require(ProfileBackup.decode(readBackup(uri)) == data) { "Не удалось проверить сохранённую копию профилей." }
+                    }
+                    toast("Копия профилей сохранена и проверена.")
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { toast(e.message ?: "Не удалось сохранить копию профилей.") }
+            }
+        }
     }
     private val receiveBluetoothFile=registerForActivityResult(ActivityResultContracts.OpenDocument()){uri->
         if(uri!=null)attempt{
@@ -237,7 +277,7 @@ class MainActivity:AppCompatActivity() {
         else if(work.streaming)pauseFlow()
     }
     override fun onSaveInstanceState(outState: Bundle) {
-        cameraDialog?.takeUnless { it.identifyingBoxes }?.let { outState.putBundle("camera_dialog", it.saveState()) }
+        cameraDialog?.takeUnless { it.temporaryMode }?.let { outState.putBundle("camera_dialog", it.saveState()) }
         outState.putBoolean("profile_actions_open", profileActionsOpen)
         super.onSaveInstanceState(outState)
     }
@@ -296,8 +336,11 @@ class MainActivity:AppCompatActivity() {
         }
         b.etSetGtin.setOnFocusChangeListener{_,focused->if(focused && editorOpen)selectEditorTarget(b.etSetGtin,"GTIN набора")}
         b.btnScanSetGtin.setOnClickListener{startEditorScan(b.etSetGtin,"GTIN набора")}
+        b.btnCameraSetGtin.visibility = if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) View.VISIBLE else View.GONE
+        b.btnCameraSetGtin.setOnClickListener { requestProfileCamera(b.etSetGtin, "GTIN набора") }
         b.compositionEditor.onTarget={field,label->selectEditorTarget(field,label)}
         b.compositionEditor.onScan={field,label->startEditorScan(field,label)}
+        b.compositionEditor.onCamera={field,label->requestProfileCamera(field,label)}
         b.compositionEditor.onError={toast(it)}
         b.btnAddCompositionRow.setOnClickListener{attempt{b.compositionEditor.addRow().requestFocus()}}
         b.btnBackupAll.setOnClickListener{showBackupDialog()}
@@ -349,6 +392,11 @@ class MainActivity:AppCompatActivity() {
             share(f,"application/json");log("Экспорт всех профилей проверен. Ключ ПК и КЭП исключены.")
         }}
         b.btnImportProfiles.setOnClickListener{pauseFlow();importProfiles.launch(arrayOf("*/*"))}
+        b.btnSaveProfilesToCloud.setOnClickListener {
+            pauseFlow()
+            val date = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).format(Date())
+            saveProfilesToDocument.launch("chz-profiles-$date.json")
+        }
         b.btnImportQueue.setOnClickListener{pauseFlow();importQueue.launch(arrayOf("*/*"))}
         b.btnShareProfileToTsd.setOnClickListener{profiles.getOrNull(selected)?.let(::showBluetoothShare)}
         b.btnShareSetToTsd.setOnClickListener{work.profile?.let(::showBluetoothShare)}
@@ -377,11 +425,8 @@ class MainActivity:AppCompatActivity() {
                     share(f,"application/json")
                 }}.show()
         }
-        b.btnCheckUpdate.setOnClickListener{
-            guardDialog().setTitle("Обновление опытной версии")
-                .setMessage("Автозагрузка старого app-release.apk отключена. Новый APK устанавливайте только после проверки версии и подписи. Старую программу и её данные не удаляйте.")
-                .setPositiveButton("Понятно",null).show()
-        }
+        b.btnCheckUpdate.setOnClickListener { checkAndroidUpdate() }
+        b.btnUpdateFromProfiles.setOnClickListener { checkAndroidUpdate() }
         b.etScanInput.showSoftInputOnFocus=false
         b.etScanInput.setOnFocusChangeListener{view,focused->if(focused)view.post{hideWorkKeyboard()}}
         b.etScanInput.setOnEditorActionListener{_,_,_->consumeKeyboardScan();true}
@@ -969,12 +1014,17 @@ class MainActivity:AppCompatActivity() {
         b.btnRemoveSet.isEnabled=canRemoveSets()
         b.btnRemoveSetFromProfiles.isEnabled=canRemoveSets()
         b.btnRefreshFromProfiles.isEnabled=!editorOpen&&!halted&&!maintenance&&!networkBusy
+        val updateAvailable = !editorOpen && !halted && !maintenance && !networkBusy && !updateBusy
+        b.btnCheckUpdate.isEnabled = updateAvailable
+        b.btnUpdateFromProfiles.isEnabled = updateAvailable
+        b.btnUpdateFromProfiles.visibility = if (editorOpen) View.GONE else View.VISIBLE
         b.btnEditProfile.isEnabled=!locked
         b.btnNewProfile.isEnabled=!locked&&!editorOpen
         b.btnDuplicateProfile.isEnabled=!locked&&!editorOpen
         b.btnBackupAll.isEnabled=!halted&&!networkBusy&&!editorOpen
         b.btnExportProfiles.isEnabled=!halted
         b.btnImportProfiles.isEnabled=p==null&&!halted&&!editorOpen
+        b.btnSaveProfilesToCloud.isEnabled=p==null&&!halted&&!editorOpen&&!maintenance
         b.btnImportQueue.isEnabled=p==null&&!halted&&!editorOpen&&SessionAccounting.emptyForImport(snapshot)
         b.btnShareProfileToTsd.isEnabled=p==null&&!halted&&!maintenance&&!editorOpen&&!networkBusy
         b.btnShareSetToTsd.isEnabled=p!=null&&!halted&&!maintenance&&!networkBusy
@@ -999,7 +1049,7 @@ class MainActivity:AppCompatActivity() {
         b.btnResetCurrentSet.isEnabled=j!=null&&!halted&&!maintenance
         b.root.keepScreenOn=work.streaming
 
-        listOf<View>(b.etProfileTitle,b.etInn,b.spinnerEnvironment,b.etSetGtin,b.compositionEditor,b.btnScanSetGtin,b.btnAddCompositionRow,b.btnSaveProfile).forEach{it.isEnabled=!locked}
+        listOf<View>(b.etProfileTitle,b.etInn,b.spinnerEnvironment,b.etSetGtin,b.compositionEditor,b.btnScanSetGtin,b.btnCameraSetGtin,b.btnAddCompositionRow,b.btnSaveProfile).forEach{it.isEnabled=!locked}
         b.spinnerProfiles.isEnabled=!locked&&!editorOpen
         b.btnDeleteProfile.isEnabled=!locked&&!editorOpen&&selected in profiles.indices
         b.tvConnection.text=if(pc.url.isBlank())"ПК не подключён" else "ПК: ${pc.url}"
@@ -1010,6 +1060,90 @@ class MainActivity:AppCompatActivity() {
         b.btnSendDraft.isEnabled=!networkBusy&&!halted&&!maintenance;b.btnRefresh.isEnabled=!networkBusy&&!halted&&!maintenance
     }
     private fun attempt(block:()->Unit){try{block()}catch(e:Exception){if(e is ProfileStorageException)storageFailure(e);toast(e.message?:"Ошибка");log(e.message?:"Ошибка")}}
+
+    private fun readyForUpdate() = !halted && !maintenance && !editorOpen && !networkBusy && snapshot.current == null
+
+    private fun checkAndroidUpdate() {
+        if (updateBusy) return
+        if (!AndroidUpdates.supported(packageName)) {
+            toast("Для этой сборки нет обновлений на GitHub.")
+            return
+        }
+        if (!readyForUpdate()) {
+            toast("Завершите сборку набора и дождитесь ответа ПК.")
+            return
+        }
+        pauseFlow()
+        scope.launch {
+            val release = updateTask("Проверяю выпуски на GitHub…") {
+                AndroidUpdates.check(BuildConfig.VERSION_NAME, packageName)
+            } ?: return@launch
+            if (!foreground) return@launch
+            val update = release.getOrNull()
+            if (update == null) {
+                toast("Установлена актуальная версия.")
+                return@launch
+            }
+            guardDialog().setTitle("Доступна версия " + update.version)
+                .setMessage("Приложение скачает APK, проверит подпись и создаст резервную копию. Установку подтвердит Android.")
+                .setNegativeButton("Позже", null)
+                .setPositiveButton("Скачать и установить") { _, _ -> downloadUpdate(update) }
+                .show()
+        }
+    }
+
+    private fun downloadUpdate(release: AndroidRelease) {
+        if (updateBusy || !readyForUpdate()) return
+        val context = applicationContext
+        scope.launch {
+            val update = updateTask("Скачиваю и проверяю APK…") {
+                AndroidUpdates.download(context, release)
+            }?.getOrNull() ?: return@launch
+            if (!foreground || !readyForUpdate()) {
+                update.file.delete()
+                toast("Сначала завершите набор, затем повторите обновление.")
+                return@launch
+            }
+            attempt { installVerifiedUpdate(update) }
+        }
+    }
+
+    private suspend fun <T> updateTask(status: String, action: () -> T): Result<T>? {
+        updateBusy = true
+        render()
+        toast(status)
+        return try {
+            Result.success(withContext(Dispatchers.IO) { action() })
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            toast(e.message ?: "Не удалось получить обновление.")
+            null
+        } finally {
+            updateBusy = false
+            render()
+        }
+    }
+
+    private fun canInstallFromApp() = Build.VERSION.SDK_INT < 26 || packageManager.canRequestPackageInstalls()
+
+    private fun installVerifiedUpdate(update: VerifiedUpdate) {
+        check(readyForUpdate() && update.file.isFile) { "Завершите набор и повторите обновление." }
+        pauseFlow()
+        if (!canInstallFromApp()) {
+            pendingUpdate = update
+            toast("Разрешите Android установку из этого приложения и вернитесь назад.")
+            updateSourceSettings.launch(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:$packageName")))
+            return
+        }
+        exportCompleteBackup(java.util.UUID.randomUUID().toString())
+        val uri = FileProvider.getUriForFile(this, "$packageName.provider", update.file)
+        startActivity(Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "application/vnd.android.package-archive")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        })
+    }
     private fun toast(message:String){activeToast?.cancel();activeToast=Toast.makeText(this,message,Toast.LENGTH_LONG);activeToast?.show()}
     private fun log(message:String){
         val entry="[${SimpleDateFormat("HH:mm:ss",Locale.ROOT).format(Date())}] $message\n"
@@ -1146,6 +1280,39 @@ class MainActivity:AppCompatActivity() {
     private fun startEditorScan(field:GtinInput,label:String) {
         if(!editorOpen || work.profile!=null || halted || dialogDepth>0)return
         selectEditorTarget(field,label);field.requestFocus();field.selectAll();hideKeyboard();startSoftwareScanTrigger()
+    }
+
+    private fun requestProfileCamera(field: GtinInput, label: String) {
+        if (!editorOpen || halted || maintenance || dialogDepth > 0 || cameraDialog != null) return
+        profileCameraTarget = field to label
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            openProfileCamera()
+        } else {
+            profileCameraPermission.launch(Manifest.permission.CAMERA)
+        }
+    }
+
+    private fun openProfileCamera() {
+        val (field, label) = profileCameraTarget ?: return
+        profileCameraTarget = null
+        if (!foreground || !editorOpen || halted || maintenance || cameraDialog != null || !field.isAttachedToWindow) return
+        selectEditorTarget(field, label)
+        hideKeyboard()
+        stopSoftwareScanTrigger()
+        val plan = CameraSession(Template(), "production", null, null, null, emptyList())
+        cameraDialog = CameraScanDialog(this, plan, null,
+            reservedCodes = { emptySet() }, onCheckFirstProfile = { false },
+            onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
+            onSave = { _, _ -> Result.failure(IllegalStateException("Открыто считывание GTIN")) },
+            onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
+            onProfileGtin = { gtin ->
+                if (editorOpen && field.isAttachedToWindow) {
+                    field.scan(gtin)
+                    b.tvEditorScanTarget.text = "$label считан камерой."
+                }
+                cameraDialog?.dismiss()
+            }
+        ).also { it.show() }
     }
     private fun restoreWork(){
         if(halted)return

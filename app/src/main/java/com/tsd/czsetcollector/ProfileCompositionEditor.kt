@@ -10,6 +10,7 @@ class ProfileCompositionEditor @JvmOverloads constructor(context:Context,attrs:A
     private val rows=mutableListOf<Row>()
     var onTarget:((GtinInput,String)->Unit)?=null
     var onScan:((GtinInput,String)->Unit)?=null
+    var onCamera:((GtinInput,String)->Unit)?=null
     var onError:((String)->Unit)?=null
     init{orientation=VERTICAL}
     private fun dp(value:Int)=(value*resources.displayMetrics.density).toInt()
@@ -24,7 +25,12 @@ class ProfileCompositionEditor @JvmOverloads constructor(context:Context,attrs:A
         val gtinLine=LinearLayout(context).apply{orientation=HORIZONTAL}
         val gtin=GtinInput(context).apply{hint="14 цифр или скан кода пачки";minHeight=dp(48);setText(gtinValue)}
         val scan=Button(context).apply{text="Скан";minHeight=dp(48);contentDescription="Сканировать GTIN пачки"}
+        val camera=Button(context).apply {
+            text="Камера"; minHeight=dp(48); contentDescription="Считать GTIN пачки камерой"
+            visibility=if(context.packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_CAMERA_ANY)) View.VISIBLE else View.GONE
+        }
         gtinLine.addView(gtin,LayoutParams(0,LayoutParams.WRAP_CONTENT,1f));gtinLine.addView(scan,LayoutParams(dp(80),LayoutParams.WRAP_CONTENT))
+        gtinLine.addView(camera,LayoutParams(LayoutParams.WRAP_CONTENT,LayoutParams.WRAP_CONTENT))
         val counts=LinearLayout(context).apply{orientation=HORIZONTAL;gravity=android.view.Gravity.CENTER_VERTICAL}
         val label=TextView(context).apply{text="Количество"}
         val minus=Button(context).apply{text="−";minHeight=dp(48);setPadding(0,0,0,0);contentDescription="Уменьшить количество на одну пачку"}
@@ -37,6 +43,7 @@ class ProfileCompositionEditor @JvmOverloads constructor(context:Context,attrs:A
         val row=Row(container,gtin,quantity);rows.add(row);addView(container)
         gtin.setOnFocusChangeListener{_,focused->if(focused)onTarget?.invoke(gtin,"GTIN пачки")}
         scan.setOnClickListener{onScan?.invoke(gtin,"GTIN пачки")}
+        camera.setOnClickListener{onCamera?.invoke(gtin,"GTIN пачки")}
         fun step(delta:Int){try{quantity.setQuantity(ProfileEditing.step(quantity.quantity(),delta).toString())}catch(e:Exception){quantity.error=e.message;onError?.invoke(e.message?:"Проверьте количество")}}
         minus.setOnClickListener{step(-1)};plus.setOnClickListener{step(1)}
         remove.setOnClickListener{

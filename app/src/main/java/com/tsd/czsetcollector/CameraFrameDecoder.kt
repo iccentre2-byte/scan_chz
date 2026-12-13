@@ -3,14 +3,14 @@ package com.tsd.czsetcollector
 import android.graphics.Rect
 import kotlin.math.abs
 
-internal class CameraFrameDecoder {
+internal class CameraFrameDecoder(private val profileFormats: Boolean = false) {
     private val reader = NativeDataMatrix
     private var regionIndex = 0
 
     fun read(frame: MatrixFrame, stillRegion: Int? = null,
              onFullFrame: ((List<CameraDetection>) -> Unit)? = null): List<CameraDetection> {
         val full = frame.crop
-        val detections = reader.read(frame, full, detail = false).toMutableList()
+        val detections = reader.read(frame, full, detail = false, profileFormats = profileFormats).toMutableList()
         onFullFrame?.invoke(detections)
         if (full.width() < 320 || full.height() < 320) return detections
         if (stillRegion != null) {
@@ -42,7 +42,7 @@ internal class CameraFrameDecoder {
         val full = frame.crop
         val (dx, dy) = rotatedCropOffset(full.left, full.top, full.right, full.bottom,
             crop.left, crop.top, crop.right, crop.bottom, frame.rotation)
-        for (detail in reader.read(frame, crop, detail = true)) {
+        for (detail in reader.read(frame, crop, detail = true, profileFormats = profileFormats)) {
             for (i in detail.corners.indices step 2) {
                 detail.corners[i] += dx.toFloat()
                 detail.corners[i + 1] += dy.toFloat()

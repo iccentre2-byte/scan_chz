@@ -26,10 +26,15 @@ ZXing::ImageView cameraView(JNIEnv* env, jobject buffer, jint rowStride, jint pi
             .rotated(rotation);
 }
 
-ZXing::ReaderOptions options(bool detail)
+ZXing::ReaderOptions options(bool detail, bool profileFormats = false)
 {
+    using ZXing::BarcodeFormat;
+    auto formats = ZXing::BarcodeFormats(BarcodeFormat::DataMatrix);
+    if (profileFormats)
+        formats = BarcodeFormat::DataMatrix | BarcodeFormat::QRCode | BarcodeFormat::EAN8 | BarcodeFormat::EAN13 |
+                  BarcodeFormat::UPCA | BarcodeFormat::ITF | BarcodeFormat::Code128;
     return ZXing::ReaderOptions()
-        .setFormats(ZXing::BarcodeFormats(ZXing::BarcodeFormat::DataMatrix))
+        .setFormats(formats)
         .setTryHarder(true)
         .setTryRotate(true)
         .setTryInvert(true)
@@ -129,7 +134,8 @@ Java_com_tsd_czsetcollector_NativeDataMatrix_copyLuminance(JNIEnv* env, jobject,
 
 extern "C" JNIEXPORT jobjectArray JNICALL
 Java_com_tsd_czsetcollector_NativeDataMatrix_readWindow(JNIEnv* env, jobject, jobject buffer,
-    jint rowStride, jint pixelStride, jint left, jint top, jint width, jint height, jint rotation, jboolean detail)
+    jint rowStride, jint pixelStride, jint left, jint top, jint width, jint height, jint rotation,
+    jboolean detail, jboolean profileFormats)
 {
     jclass type = env->FindClass("com/tsd/czsetcollector/NativeMatrixResult");
     if (!type)
@@ -141,7 +147,7 @@ Java_com_tsd_czsetcollector_NativeDataMatrix_readWindow(JNIEnv* env, jobject, jo
         auto view = cameraView(env, buffer, rowStride, pixelStride, left, top, width, height, rotation);
         if (!view.width() || !view.height())
             return env->NewObjectArray(0, type, nullptr);
-        auto decoded = ZXing::ReadBarcodes(view, options(detail));
+        auto decoded = ZXing::ReadBarcodes(view, options(detail, profileFormats));
         jobjectArray values = env->NewObjectArray(static_cast<jsize>(decoded.size()), type, nullptr);
         if (!values)
             return nullptr;
