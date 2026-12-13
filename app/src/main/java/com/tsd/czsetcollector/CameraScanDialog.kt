@@ -60,9 +60,13 @@ internal class CameraScanDialog(
     private val onDismiss: () -> Unit,
     private val onIdentifyBoxes: ((List<String>) -> Unit)? = null,
     private val onProfileGtin: ((String) -> Unit)? = null,
+    private val onCatalogCodes: ((List<String>) -> Unit)? = null,
+    private val onTestMode: () -> Unit = {},
+    private val onWorkingDraft: (String?, List<String>) -> Unit = { _, _ -> },
 ) {
     private val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
-    val temporaryMode get() = onIdentifyBoxes != null || onProfileGtin != null
+    val temporaryMode get() = onIdentifyBoxes != null || onProfileGtin != null || onCatalogCodes != null
+    private val catalogCodes = linkedSetOf<String>()
     private val binding = ActivityCameraScanBinding.inflate(activity.layoutInflater)
     private val executor = Executors.newSingleThreadExecutor()
     private val stillExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(SHOTS_PER_SERIES))
@@ -93,7 +97,7 @@ internal class CameraScanDialog(
         binding.cameraZoom.isEnabled = cameraError == null && state.maxZoomRatio > state.minZoomRatio
     }
     private var previousCodes = emptySet<String>()
-    private var live = savedState?.getBoolean("live") ?: false
+    private var live = savedState?.getBoolean("live") ?: !temporaryMode
     private var collection = newCollection()
     private var cameraError: String? = null
     private var saveError: String? = null
@@ -145,7 +149,11 @@ internal class CameraScanDialog(
         binding.preview.scaleType = PreviewView.ScaleType.FIT_CENTER
         binding.cameraBack.setOnClickListener { dismiss() }
         if (temporaryMode) {
-            binding.cameraTitle.text = if (onProfileGtin != null) "Считать GTIN" else "Удаление набора"
+            binding.cameraTitle.text = when {
+                onCatalogCodes != null -> "Сканировать пачки"
+                onProfileGtin != null -> "Считать GTIN"
+                else -> "Удаление набора"
+            }
             if (onIdentifyBoxes != null) binding.cameraPhotoMode.visibility = View.GONE
             binding.liveMode.visibility = View.GONE
             binding.cameraCount.visibility = View.GONE
@@ -162,6 +170,8 @@ internal class CameraScanDialog(
         binding.liveMode.isChecked = live
         binding.liveMode.setOnCheckedChangeListener { _, enabled ->
             live = enabled
+            onWorkingDraft(null, emptyList())
+            if (!enabled) onTestMode()
             scanGeneration++
             previousCodes = emptySet()
             collection = newCollection()
@@ -174,6 +184,7 @@ internal class CameraScanDialog(
         }
         binding.cameraReset.setOnClickListener {
             scanGeneration++
+            onWorkingDraft(null, emptyList())
             binding.root.removeCallbacks(autoSave)
             if (!live && setSaved) {
                 previousCodes = emptySet()
@@ -185,7 +196,12 @@ internal class CameraScanDialog(
             schedulePhoto()
             render()
         }
-        binding.cameraSave.setOnClickListener { if (!live) finishSet() }
+        binding.cameraSave.setOnClickListener {
+            if (onCatalogCodes != null) {
+                val matches = catalogCodes.toList()
+                if (matches.isNotEmpty()) { dismiss(); onCatalogCodes.invoke(matches) }
+            } else if (!live) finishSet()
+        }
         dialog.setContentView(binding.root)
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         dialog.setOnDismissListener { releaseCamera(); onDismiss() }
@@ -603,6 +619,20 @@ internal class CameraScanDialog(
 
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
         val codes = visible.map { it.decodedKey } + earlierCodes
+        if (onCatalogCodes != null) {
+            fun code(raw: String?) = raw?.let { runCatching { Codes.normalize(it) }.getOrNull() }
+            codes.mapNotNull(::code).forEach { if (catalogCodes.size < 50) catalogCodes.add(it) }
+            binding.codeOverlay.update(visible.map { detection ->
+                detection.copy(state = when {
+                    detection.decodedKey == null -> CameraCodeState.UNREAD
+                    code(detection.decodedKey) in catalogCodes -> CameraCodeState.READ
+                    else -> CameraCodeState.REJECTED
+                })
+            })
+            aimAtUnreadCode(visible)
+            render()
+            return
+        }
         onProfileGtin?.let { accepted ->
             fun gtin(raw: String?) = raw?.let { runCatching { Codes.profileGtin(it) }.getOrNull() }
             val values = codes.mapNotNull(::gtin).distinct()
@@ -635,6 +665,9 @@ internal class CameraScanDialog(
         val wasOpen = collection.box != null
         val wasComplete = collection.isComplete
         val observation = collection.observe(codes)
+        if (live && (wasOpen != (collection.box != null) || observation.newPacks > 0)) {
+            onWorkingDraft(collection.box, (session.packs + collection.pendingCodes()).filter { it != collection.box }.distinct())
+        }
         binding.codeOverlay.update(visible.mapIndexed { i, detection -> detection.copy(state = observation.states[i]) })
         aimAtUnreadCode(visible)
         if (!wasOpen && collection.box != null && !collection.boxConflict) onOpened()
@@ -698,6 +731,12 @@ internal class CameraScanDialog(
     }
 
     private fun render() {
+        if (onCatalogCodes != null) {
+            binding.cameraSave.isEnabled = catalogCodes.isNotEmpty()
+            binding.cameraSave.text = "Найти коды: ${catalogCodes.size}"
+            binding.cameraStatus.text = cameraError ?: "Наведите камеру на коды пачек или коробок."
+            return
+        }
         if (onProfileGtin != null) {
             binding.cameraSave.visibility = View.GONE
             binding.cameraStatus.text = cameraError ?: "Наведите камеру на один код ЧЗ или товарный штрихкод."

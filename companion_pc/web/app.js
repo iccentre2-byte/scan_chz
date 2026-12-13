@@ -256,3 +256,34 @@ $('cancelUnsent').onclick=run(async()=>{
  busy=true;busyAction='cancelUnsent';updateActions();
  try{await api('/api/cancel',{confirmed:true,items:selected.map(j=>({id:j.id,hash:j.payloadHash}))});chosen.clear();await refresh();message('Неотправленные наборы отменены. Обновите статусы на ТСД перед повторной сборкой.');}finally{busy=false;busyAction=null;updateActions();}
 });
+
+if ($('catalogForm')) {
+ let cursor=null, codes=[], matches=new Set(), count=0, loading=false;
+ async function findCatalog(reset) {
+  if(loading)return;
+  loading=true;
+  const output=$('catalogResults'), status=$('catalogStatus'), more=$('catalogNext');
+  if(reset){output.replaceChildren();cursor=null;matches=new Set();count=0;}
+  more.hidden=true;status.textContent='Ищу в общей базе…';
+  try {
+   const page=await api('/api/catalog/read',{codes,cursor});
+   for(const item of page.items){
+    count++;
+    for(const code of item.matchedCodes)matches.add(code);
+    const card=text('details','');
+    card.append(text('summary',`${item.setCode} · ${item.statusRu}`),
+      text('p',`ИНН ${item.inn} · ${item.environment} · ${item.sources.join(', ')}${item.documentId?' · документ '+item.documentId:''}`),
+      text('pre',item.children.join('\n'),'mono'));
+    output.append(card);
+   }
+   cursor=page.cursor;more.hidden=!cursor;
+   const absent=page.searched.filter(code=>!matches.has(code));
+   status.textContent=`Наборов показано: ${count}${!cursor&&absent.length?' · Не найдено кодов: '+absent.length:''}`;
+   if(!cursor&&absent.length) output.append(text('pre',absent.join('\n'),'mono'));
+  } catch(error) { status.textContent=error.message;more.hidden=!cursor; }
+  finally { loading=false; }
+ }
+ $('catalogForm').onsubmit=event=>{event.preventDefault();if(loading)return;codes=$('catalogCodes').value.split(/\r?\n/).filter(code=>code.trim());findCatalog(true);};
+ $('catalogAll').onclick=()=>{if(loading)return;$('catalogCodes').value='';codes=[];findCatalog(true);};
+ $('catalogNext').onclick=()=>findCatalog(false);
+}

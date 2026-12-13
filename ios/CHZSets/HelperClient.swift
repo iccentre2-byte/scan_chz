@@ -157,6 +157,25 @@ struct HelperHTTPError: LocalizedError {
     }
 }
 
+struct CatalogRecord: Codable, Equatable, Identifiable {
+    let id: String
+    let environment: String
+    let inn: String
+    let status: String
+    let setCode: String
+    let children: [String]
+    let documentId: String?
+    var sources: [String]? = nil
+    var statusRu: String? = nil
+    var matchedCodes: [String]? = nil
+}
+
+struct CatalogPage: Decodable {
+    let items: [CatalogRecord]
+    let cursor: String?
+    let searched: [String]
+}
+
 final class HelperClient {
     private let config: HelperConfig
     private let host: String
@@ -202,6 +221,39 @@ final class HelperClient {
             // The POST may already have committed; use a read-only request with the original UUID.
             return try await status(job)
         }
+    }
+
+    func publishCatalog(device: String, label: String, items: [CatalogRecord]) async throws {
+        struct Part: Encodable {
+            let device: String, label: String, snapshot: String
+            let part: Int, last: Bool, items: [CatalogRecord]
+        }
+        struct Receipt: Decodable { let part: Int; let complete: Bool }
+        let generation = UUID().uuidString
+        var pages: [[CatalogRecord]] = [[]]
+        var packs = 0
+        for item in items {
+            if pages[pages.count - 1].count >= 200 || packs + item.children.count > 20_000 {
+                pages.append([])
+                packs = 0
+            }
+            pages[pages.count - 1].append(item)
+            packs += item.children.count
+        }
+        for (part, page) in pages.enumerated() {
+            let last = part == pages.count - 1
+            let body = try JSONEncoder().encode(Part(device: device, label: label, snapshot: generation,
+                part: part, last: last, items: page))
+            let receipt = try JSONDecoder().decode(Receipt.self, from: await request("/v1/catalog/publish", body: body))
+            guard receipt.part == part && receipt.complete == last else { throw SetError("ПК не подтвердил копию общей базы.") }
+        }
+    }
+
+    func readCatalog(codes: [String], cursor: String?) async throws -> CatalogPage {
+        struct Query: Encodable { let codes: [String]; let cursor: String? }
+        let body = try JSONEncoder().encode(Query(codes: codes, cursor: cursor))
+        let data = try await request("/v1/catalog/read", body: body)
+        return try JSONDecoder().decode(CatalogPage.self, from: data)
     }
 
     private func checked(_ data: Data, _ job: SetJob) throws -> HelperReply {

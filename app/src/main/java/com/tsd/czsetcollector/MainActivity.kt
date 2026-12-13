@@ -48,6 +48,17 @@ class MainActivity:AppCompatActivity() {
     private var selected=0
     private var halted=false
     private var networkBusy=false
+    private var catalogBusy = false
+    private var catalogDraft: CatalogEntry? = null
+    private var catalogSent: Pair<PcConfig, List<CatalogEntry>>? = null
+    private var catalogRetryAt = 0L
+    private var catalogRefreshAt = 0L
+    private val catalogDevice by lazy {
+        prefs.getString("shared_catalog_device", null) ?: java.util.UUID.randomUUID().toString().also {
+            prefs.edit().putString("shared_catalog_device", it).commit()
+        }
+    }
+    private val catalogLabel get() = "${Build.MODEL.take(80)} · ${catalogDevice.take(6)}"
     private var updateBusy = false
     private var pendingUpdate: VerifiedUpdate? = null
     private val statusReads=StatusReadRotation()
@@ -80,6 +91,10 @@ class MainActivity:AppCompatActivity() {
     private var deleteReader: ((String) -> Unit)? = null
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openPhoneCamera()
+        else toast("Разрешите доступ к камере в настройках Android.")
+    }
+    private val catalogCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) b.root.post { openCatalogCamera() }
         else toast("Разрешите доступ к камере в настройках Android.")
     }
     private val deleteCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -194,7 +209,7 @@ class MainActivity:AppCompatActivity() {
         if(raw.isNotBlank() && runCatching{Codes.normalize(raw)}.isSuccess)consumeKeyboardScan()
     }
     private val logFile:File get()=File(getExternalFilesDir(null),"tsd_cz_logs.txt")
-    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);mainHandler.postDelayed(this,10000)}}}
+    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);publishCatalog();mainHandler.postDelayed(this,10000)}}}
     private val receiver=object:BroadcastReceiver() {
         override fun onReceive(context:Context?,intent:Intent?) {
             if(intent==null)return
@@ -392,6 +407,7 @@ class MainActivity:AppCompatActivity() {
             share(f,"application/json");log("Экспорт всех профилей проверен. Ключ ПК и КЭП исключены.")
         }}
         b.btnImportProfiles.setOnClickListener{pauseFlow();importProfiles.launch(arrayOf("*/*"))}
+        b.btnSharedCatalog.setOnClickListener { showCatalogSearch() }
         b.btnSaveProfilesToCloud.setOnClickListener {
             pauseFlow()
             val date = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).format(Date())
@@ -784,8 +800,11 @@ class MainActivity:AppCompatActivity() {
             onPacksAccepted = { count -> scanFeedback?.playCameraPacks(count) },
             onTestAssembled = { scanFeedback?.playCamera(ScanSignal.COMPLETED) },
             onSave = ::saveCameraBatch,
+            onTestMode = { scanFeedback?.warnTestMode() },
+            onWorkingDraft = ::updateCatalogDraft,
             onDismiss = {
                 scanFeedback?.clearCameraBeeps()
+                catalogDraft = null
                 cameraDialog = null
                 if (!isDestroyed && !isFinishing) render()
             },
@@ -797,6 +816,7 @@ class MainActivity:AppCompatActivity() {
         val result = CollectionScan.completeCameraBatch(snapshot, checkNotNull(work.profile), codes)
         check(persist(result.snapshot)) { "Не удалось сохранить набор. Проверьте состояние очереди." }
         snapshot = result.snapshot
+        catalogDraft = null
         workScreen.savedCompletion(snapshot)
         showScanResult(result.message, signal = ScanSignal.COMPLETED)
         log(result.message)
@@ -942,6 +962,111 @@ class MainActivity:AppCompatActivity() {
              catch(e:Exception){if(notify){log("Связь с ПК: ${e.message}. Очередь сохранена.");toast("${e.message}\nНаборы не удалены")}}
             finally{networkBusy=false;render()}
         }
+    }
+
+    private fun updateCatalogDraft(box: String?, children: List<String>) {
+        val profile = work.profile
+        catalogDraft = if (box == null || profile == null) null else {
+            val id = snapshot.current?.takeIf { it.setCode == box }?.id
+                ?: catalogDraft?.takeIf { it.setCode == box }?.id ?: java.util.UUID.randomUUID().toString()
+            CatalogEntry(id, profile.environment, profile.inn, "COLLECTING", box, children, null)
+        }
+    }
+
+    private fun publishCatalog(force: Boolean = false) {
+        val config = pc
+        val now = SystemClock.elapsedRealtime()
+        if (config.url.isBlank() || halted || maintenance || catalogBusy || (!force && now < catalogRetryAt)) return
+        val draft = catalogDraft ?: snapshot.current?.takeIf { it.setCode.isNotEmpty() }?.let(::CatalogEntry)
+        val entries = snapshot.jobs.map(::CatalogEntry) + listOfNotNull(draft)
+        val sent = config to entries
+        if (!force && sent == catalogSent && now < catalogRefreshAt) return
+        catalogBusy = true
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { PcClient(config).publishCatalog(catalogDevice, catalogLabel, entries) }
+                catalogSent = sent
+                catalogRefreshAt = SystemClock.elapsedRealtime() + 300_000L
+                if (force) toast("Копия обновлена · $catalogLabel")
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                catalogRetryAt = SystemClock.elapsedRealtime() + 45_000L
+                if (force) toast(error.message ?: "Не удалось обновить общую базу.")
+            } finally { catalogBusy = false }
+        }
+    }
+
+    private fun showCatalogSearch() {
+        if (pc.url.isBlank()) {
+            connectDialog()
+            return
+        }
+        val input = EditText(this).apply {
+            hint = "Код пачки, коробки или серийный номер"
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+        }
+        val builder = guardDialog().setTitle("Общие наборы и поиск пачек")
+            .setMessage("Каждый код с новой строки. Это устройство: $catalogLabel")
+            .setView(input)
+            .setPositiveButton("Найти") { _, _ ->
+                val codes = input.text.lineSequence().filter { it.isNotBlank() }.toList()
+                readCatalog(codes)
+            }
+            .setNegativeButton("Все наборы") { _, _ -> readCatalog(emptyList()) }
+        if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
+            builder.setNeutralButton("Камера") { _, _ -> b.root.post { openCatalogCamera() } }
+        }
+        builder.show()
+        publishCatalog(force = true)
+    }
+
+    private fun openCatalogCamera() {
+        if (!foreground || cameraDialog != null) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            catalogCameraPermission.launch(Manifest.permission.CAMERA)
+            return
+        }
+        hideKeyboard()
+        val plan = CameraSession(Template(), "production", null, null, null, emptyList())
+        cameraDialog = CameraScanDialog(this, plan, null, reservedCodes = { emptySet() },
+            onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
+            onSave = { _, _ -> Result.failure(IllegalStateException("Открыт поиск пачек")) },
+            onDismiss = { cameraDialog = null }, onCatalogCodes = { readCatalog(it) }).also { it.show() }
+    }
+
+    private fun readCatalog(codes: List<String>, cursor: String? = null, alreadyFound: Set<String> = emptySet()) {
+        if (codes.size > 50) { toast("За один поиск можно обработать до 50 кодов."); return }
+        val config = pc
+        scope.launch {
+            try {
+                val page = withContext(Dispatchers.IO) { PcClient(config).readCatalog(codes, cursor) }
+                if (foreground && !isFinishing) showCatalogPage(page, codes, alreadyFound)
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) { toast(error.message ?: "Не удалось прочитать общую базу.") }
+        }
+    }
+
+    private fun showCatalogPage(page: CatalogPage, codes: List<String>, alreadyFound: Set<String>) {
+        val found = alreadyFound + page.items.flatMap { it.matchedCodes.orEmpty() }
+        val absent = if (page.cursor == null) page.searched.filterNot(found::contains) else emptyList()
+        val title = if (page.items.isEmpty()) "Наборы не найдены" else "Наборы с ПК · ${page.items.size}"
+        val dialog = guardDialog().setTitle(title).setNegativeButton("Поиск") { _, _ -> showCatalogSearch() }
+        if (page.items.isNotEmpty() || absent.isNotEmpty()) {
+            val rows = page.items.map { "${it.setCode}\n${it.summary()}" } +
+                listOfNotNull("Не найдено кодов: ${absent.size}".takeIf { absent.isNotEmpty() })
+            dialog.setItems(rows.toTypedArray()) { _, index ->
+                val entry = page.items.getOrNull(index)
+                val detail = entry?.let {
+                    listOfNotNull(it.setCode, it.summary(), "ИНН ${it.inn} · ${it.environment}",
+                        it.documentId?.let { id -> "Документ $id" }, it.children.joinToString("\n")).joinToString("\n\n")
+                } ?: absent.joinToString("\n")
+                guardDialog().setTitle(if (entry == null) "Не найдены в общей базе" else "Состав набора")
+                    .setMessage(detail).setPositiveButton("К списку") { _, _ -> showCatalogPage(page, codes, alreadyFound) }.show()
+            }
+        }
+        page.cursor?.let { next -> dialog.setPositiveButton("Дальше") { _, _ -> readCatalog(codes, next, found) } }
+        dialog.show()
     }
     private fun applyReply(original:Job,reply:Job):Boolean {
         val next=PcReplyCommit.apply(snapshot,original,reply){persist(it)} ?: return false

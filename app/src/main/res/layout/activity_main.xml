@@ -29,6 +29,7 @@
                     <Button android:id="@+id/btnReceiveFromTsd" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Принять файл с другого ТСД" android:minHeight="48dp" />
                 </LinearLayout>
                 <Button android:id="@+id/btnViewQueue" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Все наборы и история сессий" android:minHeight="48dp" />
+                <Button android:id="@+id/btnSharedCatalog" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Общие наборы и поиск пачек" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRemoveSetFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRefreshFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />
                 <Button android:id="@+id/btnUpdateFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Проверить обновление на GitHub" android:minHeight="48dp" />

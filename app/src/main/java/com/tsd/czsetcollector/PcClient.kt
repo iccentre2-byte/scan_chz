@@ -74,6 +74,43 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return parseReply(read { transport.get("/v1/jobs/$id") }, id)
     }
 
+    fun publishCatalog(device: String, label: String, entries: List<CatalogEntry>) {
+        data class Part(val device: String, val label: String, val snapshot: String, val part: Int,
+                        val last: Boolean, val items: List<CatalogEntry>)
+        val generation = java.util.UUID.randomUUID().toString()
+        val pages = mutableListOf<MutableList<CatalogEntry>>(mutableListOf())
+        var packs = 0
+        for (entry in entries) {
+            if (pages.last().size >= 200 || packs + entry.children.size > 20_000) {
+                pages.add(mutableListOf())
+                packs = 0
+            }
+            pages.last().add(entry)
+            packs += entry.children.size
+        }
+        pages.forEachIndexed { index, items ->
+            val last = index == pages.lastIndex
+            val body = gson.toJson(Part(device, label, generation, index, last, items))
+            val reply = catalogRequest("publish", body)
+            require(BackupJson.integer(reply["part"]) == index && BackupJson.boolean(reply["complete"]) == last) {
+                "ПК не подтвердил копию общей базы."
+            }
+        }
+    }
+
+    fun readCatalog(codes: List<String>, cursor: String?): CatalogPage {
+        data class Query(val codes: List<String>, val cursor: String?)
+        val reply = catalogRequest("read", gson.toJson(Query(codes, cursor)))
+        return gson.fromJson(reply, CatalogPage::class.java)
+    }
+
+    private fun catalogRequest(action: String, body: String): JsonObject = try {
+        BackupJson.objectValue(BackupJson.parse(transport.post("/v1/catalog/$action", body)))
+    } catch (error: PcHttpException) {
+        if (error.code == 404) throw IllegalStateException("Для общей базы обновите помощник на ПК.", error)
+        throw diagnostic(error)
+    }
+
     fun confirmsAbsent(id: String): Boolean {
         java.util.UUID.fromString(id)
         return try {

@@ -341,13 +341,14 @@ struct QRInput: View {
 @MainActor
 final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
     enum Phrase: String {
-        case opened, assembled, closed
+        case opened, assembled, closed, testMode
 
         var message: String {
             switch self {
             case .opened: return "Набор открыт"
             case .assembled: return "Набор собран"
             case .closed: return "Набор закрыт"
+            case .testMode: return "Внимание, тестовый режим"
             }
         }
 
@@ -414,7 +415,8 @@ final class ScanFeedback: NSObject, ObservableObject, AVAudioPlayerDelegate {
             if voicePlayer == nil { playNextVoice() }
             return
         }
-        guard let voice = Self.russianVoice(gender == "female" ? .female : .male) else { return }
+        guard let voice = Self.russianVoice(gender == "female" ? .female : .male) ??
+            (phrase == .testMode ? AVSpeechSynthesisVoice(language: "ru-RU") : nil) else { return }
         let line = AVSpeechUtterance(string: phrase.message)
         line.voice = voice
         speech.speak(line)
@@ -467,7 +469,7 @@ struct SetCaptureView: View {
     @State private var collection: SetCollection
     @State private var sessionID: UUID?
     @State private var used: Set<String> = []
-    @State private var live = false
+    @State private var live = true
     @State private var photoMode = false
     @State private var lostMode: Bool?
     @State private var confirmation: String?
@@ -563,6 +565,10 @@ struct SetCaptureView: View {
                 Text("Пачки текущего набора будут сброшены. Готовые наборы останутся в очереди.")
             }
         }
+        .task {
+            if live && sessionID == nil { setMode(true) }
+        }
+        .onDisappear { store.setCatalogDraft(box: nil) }
         .task(id: canAutoSave) {
             guard canAutoSave else { return }
             try? await Task.sleep(nanoseconds: 450_000_000)
@@ -610,11 +616,12 @@ struct SetCaptureView: View {
             live = enabled
             used = enabled ? store.usedCodes(in: profile.environment) : []
             checkedFirstBox = false
+            if !enabled { feedback.say(.testMode, gender: voiceGender) }
         } catch { message = error.localizedDescription }
     }
 
     private func process(_ codes: [String?]) -> [CodeMark] {
-        guard confirmation == nil && profilePrompt == nil && !cameraUnavailable && phase == .active else {
+        guard confirmation == nil && profilePrompt == nil && !cameraUnavailable && phase == .active && (!live || sessionID != nil) else {
             return codes.map { _ in .waiting }
         }
         if !checkedFirstBox && collection.box == nil {
@@ -642,6 +649,7 @@ struct SetCaptureView: View {
             if packBeeps { feedback.acceptedPacks(next.children.count - collection.children.count) }
             if !live && !collection.complete && next.complete { say(.assembled) }
             collection = next
+            if live { store.setCatalogDraft(box: next.box, children: next.children, profile: profile) }
         }
         return marks
     }
@@ -666,6 +674,7 @@ struct SetCaptureView: View {
     }
 
     private func reset() {
+        store.setCatalogDraft(box: nil)
         collection = SetCollection(template: profile.template)
         commitFailed = false
         completed = false

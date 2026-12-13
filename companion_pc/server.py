@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU
+from catalog import Catalog
 from signer import WindowsSigner, certificates
 from transport import setup
 
@@ -57,6 +58,7 @@ class State:
     def __init__(self, data_dir, settings, advertise=None):
         self.settings=settings; self.admin_key=secrets.token_urlsafe(32)
         self.data_dir=data_dir; self.store=Store(data_dir/'queue.sqlite3'); self.engine=Engine(self.store)
+        self.catalog=Catalog(self.store)
         self.sessions={}; self.operations={}; self.op_lock=threading.RLock(); self.worker=concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.api_lock=threading.RLock(); self.stop=threading.Event(); self.advertise=advertise
         self.sync_lock=threading.RLock(); self.sync_records={}
@@ -317,6 +319,10 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/v1/ping' and method=='GET': self.response(200,{'version':VERSION,'signing':'PC confirmation required'}); return
             if path=='/v1/jobs' and method=='POST':
                 self.response(200,self.state.store.enqueue(self.read_json())); return
+            if path=='/v1/catalog/publish' and method=='POST':
+                self.response(200,self.state.catalog.publish(self.read_json())); return
+            if path=='/v1/catalog/read' and method=='POST':
+                self.response(200,self.state.catalog.read(self.read_json())); return
             if path.startswith('/v1/jobs/') and method=='GET':
                 ident=str(uuid.UUID(path.split('/')[-1]))
                 try: job=self.state.store.get(ident)
@@ -327,6 +333,8 @@ class Handler(BaseHTTPRequestHandler):
             jobs=self.state.public_jobs()
             self.response(200,{'version':VERSION,'jobs':jobs,'syncGroups':self.state.public_sync(jobs),
                        'operations':self.state.public_operations(jobs),'selectionLimit':MAX_SELECTION,'dataDir':str(self.state.data_dir)}); return
+        if path=='/api/catalog/read' and method=='POST':
+            self.response(200,self.state.catalog.read(self.read_json())); return
         if path=='/api/connection' and method=='GET': self.response(200,self.state.connection()); return
         if path=='/api/pair.svg' and method=='GET':
             import qrcode

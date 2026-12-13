@@ -23,6 +23,21 @@ final class SetStore: ObservableObject {
     var queue: [QueueEntry] { state.queue }
     var sessions: [CollectionSession] { state.sessions ?? [] }
     private let file: URL
+    private let catalogDevice: String = {
+        let key = "sharedCatalogDevice"
+        if let saved = UserDefaults.standard.string(forKey: key), UUID(uuidString: saved) != nil { return saved }
+        let device = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(device, forKey: key)
+        return device
+    }()
+    var catalogLabel: String { "iPhone · " + catalogDevice.prefix(6) }
+    private var catalogDraft: CatalogRecord?
+    private var catalogPushing = false
+    private var lastCatalog: [CatalogRecord]?
+    private var lastCatalogHelper: HelperConfig?
+    private var catalogRetry = Date.distantPast
+    private var catalogPublished = Date.distantPast
+    @Published private(set) var catalogNotice: String?
 
     init() {
         let directory = URL.applicationSupportDirectory.appendingPathComponent("CHZSets", isDirectory: true)
@@ -193,6 +208,38 @@ final class SetStore: ObservableObject {
         try await HelperClient(config).ping()
         try HelperKeychain.save(config)
         helper = config
+        catalogRetry = .distantPast
+    }
+
+    func setCatalogDraft(box: String?, children: [String] = [], profile: Profile? = nil) {
+        guard let box, let profile else { catalogDraft = nil; return }
+        let id = catalogDraft?.setCode == box ? catalogDraft?.id ?? UUID().uuidString : UUID().uuidString
+        catalogDraft = CatalogRecord(id: id, environment: profile.environment, inn: profile.inn,
+                                    status: "COLLECTING", setCode: box, children: children, documentId: nil)
+    }
+
+    func publishCatalog(force: Bool = false) async {
+        guard let helper, storageIssue == nil, !catalogPushing,
+              force || Date() >= catalogRetry else { return }
+        var items = queue.map { row in
+            CatalogRecord(id: row.id, environment: row.job.environment, inn: row.job.inn,
+                          status: row.status, setCode: row.job.setCode, children: row.job.children, documentId: row.documentID)
+        }
+        if let catalogDraft { items.append(catalogDraft) }
+        guard force || lastCatalogHelper != helper || lastCatalog != items || Date().timeIntervalSince(catalogPublished) > 300 else { return }
+        catalogPushing = true
+        defer { catalogPushing = false }
+        do {
+            try await HelperClient(helper).publishCatalog(device: catalogDevice, label: catalogLabel, items: items)
+            lastCatalogHelper = helper
+            lastCatalog = items
+            catalogPublished = Date()
+            catalogNotice = "Копия устройства обновлена · \(catalogLabel)"
+        } catch is CancellationError { return }
+        catch {
+            catalogRetry = Date().addingTimeInterval(45)
+            catalogNotice = (error as? HelperHTTPError)?.code == 404 ? "Для общей базы обновите помощник на ПК." : error.localizedDescription
+        }
     }
 
     func sync(_ id: String) async throws {
