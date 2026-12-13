@@ -196,7 +196,10 @@ final class SetStore: ObservableObject {
     }
 
     func sync(_ id: String) async throws {
-        guard activeRequest == nil, var item = state.queue.first(where: { $0.id == id }) else { return }
+        guard activeRequest == nil else { throw SetError("Дождитесь ответа помощника.") }
+        guard var item = state.queue.first(where: { $0.id == id }) else {
+            throw SetError("Запись очереди отсутствует.")
+        }
         guard let helper else { throw SetError("Сначала считайте QR подключения помощника ПК.") }
         if let pin = item.helperPin, pin != helper.pin.lowercased() {
             throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
