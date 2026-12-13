@@ -104,6 +104,14 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return gson.fromJson(reply, CatalogPage::class.java)
     }
 
+    internal fun downloadCatalog(previous: CatalogSnapshot?): CatalogSnapshot {
+        data class Query(val cursor: String?, val revision: String?, val knownRevision: String?, val snapshot: Boolean = true)
+        return downloadCatalog(config.pin, previous) { cursor, revision, known ->
+            val reply = catalogRequest("read", gson.toJson(Query(cursor, revision, known)))
+            gson.fromJson(reply, CatalogPage::class.java)
+        }
+    }
+
     private fun catalogRequest(action: String, body: String): JsonObject = try {
         BackupJson.objectValue(BackupJson.parse(transport.post("/v1/catalog/$action", body)))
     } catch (error: PcHttpException) {

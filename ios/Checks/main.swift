@@ -148,6 +148,12 @@ if CommandLine.arguments.count == 2 {
     let catalog = try await client.readCatalog(codes: [job.setCode, neighborJob.setCode], cursor: nil)
     precondition(catalog.items.contains { $0.id == accepted.job.id && $0.status == "WAITING_SIGNATURE" })
     precondition(catalog.items.contains { $0.id == local.id && $0.sources == ["iPhone fixture"] })
+    let snapshot = try await client.downloadCatalog(previous: nil)
+    precondition(snapshot.entries.count == 2 && snapshot.devices.count == 1)
+    let offline = try snapshot.search([neighborJob.setCode], cursor: nil)
+    precondition(offline.items.contains { $0.id == local.id && $0.matchedCodes == [neighborJob.setCode] })
+    let current = try await client.downloadCatalog(previous: snapshot)
+    precondition(current.downloadedAt == snapshot.downloadedAt && current.entries == snapshot.entries)
     let wrongPin = HelperConfig(url: fixture.url, key: fixture.key, pin: String(repeating: "0", count: 64))
     do {
         try await HelperClient(wrongPin).ping()

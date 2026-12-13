@@ -46,6 +46,20 @@ final class SetStore: ObservableObject {
     private var catalogRetry = Date.distantPast
     private var catalogPublished = Date.distantPast
     @Published private(set) var catalogNotice: String?
+    @Published private var downloadedCatalog: CatalogSnapshot?
+    @Published private(set) var catalogDownloadNotice: String?
+    @Published private(set) var catalogDownloading = false
+    private var catalogFileLoaded = false
+    private var catalogRestore: Task<CatalogSnapshot?, Never>?
+    private var nextCatalogDownload = Date.distantPast
+    private var catalogFile: URL {
+        file.deletingLastPathComponent().appendingPathComponent("SharedCatalog", isDirectory: true)
+            .appendingPathComponent("snapshot.json")
+    }
+    var sharedCatalog: CatalogSnapshot? {
+        guard let helper, downloadedCatalog?.helperPin == helper.pin.lowercased() else { return nil }
+        return downloadedCatalog
+    }
 
     init() {
         let directory = URL.applicationSupportDirectory.appendingPathComponent("CHZSets", isDirectory: true)
@@ -247,6 +261,59 @@ final class SetStore: ObservableObject {
         catch {
             catalogRetry = Date().addingTimeInterval(45)
             catalogNotice = (error as? HelperHTTPError)?.code == 404 ? "Для общей базы обновите помощник на ПК." : error.localizedDescription
+        }
+    }
+
+    func restoreSharedCatalog() async {
+        guard !catalogFileLoaded else { return }
+        let target = catalogFile
+        if catalogRestore == nil {
+            catalogRestore = Task.detached(priority: .utility) {
+                guard let bytes = try? Data(contentsOf: target),
+                      let result = try? JSONDecoder().decode(CatalogSnapshot.self, from: bytes), result.format == 1 else { return nil as CatalogSnapshot? }
+                return result
+            }
+        }
+        let saved = await catalogRestore?.value
+        if !catalogFileLoaded {
+            downloadedCatalog = saved ?? nil
+            catalogFileLoaded = true
+        }
+        catalogRestore = nil
+    }
+
+    func refreshSharedCatalog(force: Bool = false) async {
+        guard !Task.isCancelled, !catalogDownloading, force || Date() >= nextCatalogDownload else { return }
+        nextCatalogDownload = Date().addingTimeInterval(30)
+        catalogDownloading = true
+        defer { catalogDownloading = false }
+        await restoreSharedCatalog()
+        let target = catalogFile
+        guard !Task.isCancelled, let helper else { return }
+        do {
+            let previous = sharedCatalog
+            let result = try await HelperClient(helper).downloadCatalog(previous: previous)
+            if previous?.revision != result.revision {
+                try await Task.detached(priority: .utility) {
+                    var folder = target.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+                    var excluded = URLResourceValues()
+                    excluded.isExcludedFromBackup = true
+                    try folder.setResourceValues(excluded)
+                    let data = try JSONEncoder().encode(result)
+                    try data.write(to: target, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                }.value
+            }
+            if self.helper == helper {
+                downloadedCatalog = result
+                catalogDownloadNotice = nil
+            }
+        } catch is CancellationError { return }
+        catch {
+            if self.helper == helper {
+                catalogDownloadNotice = (error as? HelperHTTPError)?.code == 404 ?
+                    "Для локальной копии обновите помощник до версии 1.3.7." : error.localizedDescription
+            }
         }
     }
 

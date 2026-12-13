@@ -20,8 +20,10 @@ struct CHZSetsApp: App {
             .environmentObject(store)
             .task(id: phase) {
                 guard phase == .active else { return }
+                await store.restoreSharedCatalog()
                 while !Task.isCancelled {
                     await store.publishCatalog()
+                    await store.refreshSharedCatalog()
                     try? await Task.sleep(for: .seconds(10))
                 }
             }
@@ -378,18 +380,39 @@ private struct SharedCatalogView: View {
     @State private var notice: String?
     @State private var loading = false
     @State private var scanning = false
+    @State private var searchSnapshot: CatalogSnapshot?
 
     var body: some View {
         NavigationStack {
             List {
+                Section {
+                    if let copy = store.sharedCatalog {
+                        LabeledContent("Наборов на iPhone", value: "\(copy.entries.count)")
+                        LabeledContent("Полная копия от", value: copy.downloadedAt.formatted(date: .abbreviated, time: .shortened))
+                        if !copy.devices.isEmpty {
+                            DisclosureGroup("Копии с устройств") {
+                                ForEach(copy.devices) { source in
+                                    LabeledContent(source.label, value: "\(source.count) · " +
+                                        Date(timeIntervalSince1970: source.updated).formatted(date: .abbreviated, time: .shortened))
+                                }
+                            }
+                        }
+                    } else { Text("Полная копия ещё не загружена на iPhone.") }
+                    if store.catalogDownloading { ProgressView("Сверяю базу с ПК…") }
+                    if let warning = store.catalogDownloadNotice { Text(warning).font(.footnote) }
+                }
                 Section {
                     TextField("Data Matrix или серийный номер", text: $input, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Найти") { search(input.split(whereSeparator: \.isNewline).map(String.init)) }
                     Button("Камера", systemImage: "viewfinder") { scanning = true }
                     Button("Все наборы", systemImage: "arrow.clockwise") { input = ""; search([]) }
-                    Button("Обновить копию этого iPhone на ПК") {
-                        Task { await store.publishCatalog(force: true); search(codes) }
+                    Button("Синхронизировать общую базу") {
+                        Task {
+                            await store.publishCatalog(force: true)
+                            await store.refreshSharedCatalog(force: true)
+                            search(codes)
+                        }
                     }
                     if let message = store.catalogNotice { Text(message).font(.footnote) }
                 }.disabled(loading || store.helper == nil)
@@ -426,13 +449,20 @@ private struct SharedCatalogView: View {
             .sheet(isPresented: $scanning) {
                 CatalogCamera { scanned in input = scanned.joined(separator: "\n"); search(scanned) }
             }
-            .onAppear { if records.isEmpty && notice == nil { search([]) } }
+            .task {
+                await store.restoreSharedCatalog()
+                if records.isEmpty && notice == nil && !loading { search([]) }
+            }
+            .onChange(of: store.sharedCatalog?.revision) { _, _ in
+                if records.isEmpty && !loading { search(codes) }
+            }
         }
     }
 
     private func search(_ values: [String]) {
         guard !loading else { return }
         guard values.count <= 50 else { notice = "За один поиск можно обработать до 50 кодов."; return }
+        searchSnapshot = store.sharedCatalog
         codes = values
         load(reset: true)
     }
@@ -445,7 +475,13 @@ private struct SharedCatalogView: View {
         Task {
             defer { loading = false }
             do {
-                let page = try await HelperClient(helper).readCatalog(codes: codes, cursor: cursor)
+                let page: CatalogPage
+                if let saved = searchSnapshot {
+                    let query = codes, after = cursor
+                    page = try await Task.detached(priority: .userInitiated) { try saved.search(query, cursor: after) }.value
+                } else {
+                    page = try await HelperClient(helper).readCatalog(codes: codes, cursor: cursor)
+                }
                 records.append(contentsOf: page.items)
                 cursor = page.cursor
                 searched = page.searched

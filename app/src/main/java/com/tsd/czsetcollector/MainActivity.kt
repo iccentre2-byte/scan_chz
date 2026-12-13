@@ -53,6 +53,13 @@ class MainActivity:AppCompatActivity() {
     private var catalogSent: Pair<PcConfig, List<CatalogEntry>>? = null
     private var catalogRetryAt = 0L
     private var catalogRefreshAt = 0L
+    private val catalogFile by lazy { CatalogFile(File(noBackupFilesDir, "shared-catalog.json")) }
+    private var catalogReplica: CatalogSnapshot? = null
+    private var catalogFileLoaded = false
+    private var catalogDownloading = false
+    private var catalogPollAt = 0L
+    private var catalogDownloadError: String? = null
+    private var catalogSearchDialog: AlertDialog? = null
     private val catalogDevice by lazy {
         prefs.getString("shared_catalog_device", null) ?: java.util.UUID.randomUUID().toString().also {
             prefs.edit().putString("shared_catalog_device", it).commit()
@@ -209,7 +216,7 @@ class MainActivity:AppCompatActivity() {
         if(raw.isNotBlank() && runCatching{Codes.normalize(raw)}.isSuccess)consumeKeyboardScan()
     }
     private val logFile:File get()=File(getExternalFilesDir(null),"tsd_cz_logs.txt")
-    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);publishCatalog();mainHandler.postDelayed(this,10000)}}}
+    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);publishCatalog();refreshCatalogReplica();mainHandler.postDelayed(this,10000)}}}
     private val receiver=object:BroadcastReceiver() {
         override fun onReceive(context:Context?,intent:Intent?) {
             if(intent==null)return
@@ -988,12 +995,64 @@ class MainActivity:AppCompatActivity() {
                 catalogSent = sent
                 catalogRefreshAt = SystemClock.elapsedRealtime() + 300_000L
                 if (force) toast("Копия обновлена · $catalogLabel")
+                if (catalogReplica == null) refreshCatalogReplica(force = true)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) {
                 catalogRetryAt = SystemClock.elapsedRealtime() + 45_000L
                 if (force) toast(error.message ?: "Не удалось обновить общую базу.")
             } finally { catalogBusy = false }
         }
+    }
+
+    private fun currentCatalogReplica() = catalogReplica?.takeIf { it.helperPin.equals(pc.pin, true) }
+
+    private fun refreshCatalogReplica(force: Boolean = false) {
+        val now = SystemClock.elapsedRealtime()
+        if (halted || maintenance || catalogDownloading || (!force && now < catalogPollAt)) return
+        catalogPollAt = now + 30_000L
+        catalogDownloading = true
+        catalogSearchDialog?.setMessage(catalogHeader())
+        val config = pc
+        scope.launch {
+            try {
+                if (!catalogFileLoaded) {
+                    catalogReplica = withContext(Dispatchers.IO) { catalogFile.load() }
+                    catalogFileLoaded = true
+                    catalogSearchDialog?.setMessage(catalogHeader())
+                }
+                if (config.url.isBlank()) return@launch
+                val previous = catalogReplica
+                val received = withContext(Dispatchers.IO) {
+                    val result = PcClient(config).downloadCatalog(previous)
+                    coroutineContext.ensureActive()
+                    if (previous == null || previous.helperPin != result.helperPin || previous.revision != result.revision) {
+                        catalogFile.save(result)
+                    }
+                    result
+                }
+                if (pc == config) {
+                    catalogReplica = received
+                    catalogDownloadError = null
+                }
+            } catch (error: CancellationException) { throw error }
+            catch (error: Exception) {
+                if (pc == config) catalogDownloadError = error.message ?: "Не удалось обновить копию с ПК."
+            } finally {
+                catalogDownloading = false
+                catalogSearchDialog?.setMessage(catalogHeader())
+            }
+        }
+    }
+
+    private fun catalogHeader(): String {
+        val saved = currentCatalogReplica()
+        val state = if (saved == null) "Полной копии пока нет." else {
+            val date = SimpleDateFormat("dd.MM HH:mm", Locale.getDefault()).format(Date(saved.downloadedAt))
+            val sources = saved.devices.joinToString("\n") { "${it.label} · ${it.count}" }
+            "На устройстве: ${saved.entries.size} наборов · копия от $date" + if (sources.isEmpty()) "" else "\n$sources"
+        }
+        return listOfNotNull(state, if (catalogDownloading) "Сверяю базу с ПК…" else catalogDownloadError,
+            "Каждый код с новой строки. Это устройство: $catalogLabel").joinToString("\n\n")
     }
 
     private fun showCatalogSearch() {
@@ -1006,8 +1065,8 @@ class MainActivity:AppCompatActivity() {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
         }
-        val builder = guardDialog().setTitle("Общие наборы и поиск пачек")
-            .setMessage("Каждый код с новой строки. Это устройство: $catalogLabel")
+        val builder = guardDialog(onDismiss = { catalogSearchDialog = null }).setTitle("Общие наборы и поиск пачек")
+            .setMessage(catalogHeader())
             .setView(input)
             .setPositiveButton("Найти") { _, _ ->
                 val codes = input.text.lineSequence().filter { it.isNotBlank() }.toList()
@@ -1017,8 +1076,9 @@ class MainActivity:AppCompatActivity() {
         if (packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
             builder.setNeutralButton("Камера") { _, _ -> b.root.post { openCatalogCamera() } }
         }
-        builder.show()
-        publishCatalog(force = true)
+        catalogSearchDialog = builder.show()
+        publishCatalog()
+        refreshCatalogReplica(force = true)
     }
 
     private fun openCatalogCamera() {
@@ -1035,22 +1095,23 @@ class MainActivity:AppCompatActivity() {
             onDismiss = { cameraDialog = null }, onCatalogCodes = { readCatalog(it) }).also { it.show() }
     }
 
-    private fun readCatalog(codes: List<String>, cursor: String? = null, alreadyFound: Set<String> = emptySet()) {
+    private fun readCatalog(codes: List<String>, cursor: String? = null, alreadyFound: Set<String> = emptySet(),
+                            replica: CatalogSnapshot? = currentCatalogReplica()) {
         if (codes.size > 50) { toast("За один поиск можно обработать до 50 кодов."); return }
         val config = pc
         scope.launch {
             try {
-                val page = withContext(Dispatchers.IO) { PcClient(config).readCatalog(codes, cursor) }
-                if (foreground && !isFinishing) showCatalogPage(page, codes, alreadyFound)
+                val page = withContext(Dispatchers.IO) { replica?.page(codes, cursor) ?: PcClient(config).readCatalog(codes, cursor) }
+                if (foreground && !isFinishing) showCatalogPage(page, codes, alreadyFound, replica)
             } catch (error: CancellationException) { throw error }
             catch (error: Exception) { toast(error.message ?: "Не удалось прочитать общую базу.") }
         }
     }
 
-    private fun showCatalogPage(page: CatalogPage, codes: List<String>, alreadyFound: Set<String>) {
+    private fun showCatalogPage(page: CatalogPage, codes: List<String>, alreadyFound: Set<String>, replica: CatalogSnapshot?) {
         val found = alreadyFound + page.items.flatMap { it.matchedCodes.orEmpty() }
         val absent = if (page.cursor == null) page.searched.filterNot(found::contains) else emptyList()
-        val title = if (page.items.isEmpty()) "Наборы не найдены" else "Наборы с ПК · ${page.items.size}"
+        val title = if (page.items.isEmpty()) "Наборы не найдены" else "${if (replica == null) "Наборы с ПК" else "Наборы из копии"} · ${page.items.size}"
         val dialog = guardDialog().setTitle(title).setNegativeButton("Поиск") { _, _ -> showCatalogSearch() }
         if (page.items.isNotEmpty() || absent.isNotEmpty()) {
             val rows = page.items.map { "${it.setCode}\n${it.summary()}" } +
@@ -1062,10 +1123,10 @@ class MainActivity:AppCompatActivity() {
                         it.documentId?.let { id -> "Документ $id" }, it.children.joinToString("\n")).joinToString("\n\n")
                 } ?: absent.joinToString("\n")
                 guardDialog().setTitle(if (entry == null) "Не найдены в общей базе" else "Состав набора")
-                    .setMessage(detail).setPositiveButton("К списку") { _, _ -> showCatalogPage(page, codes, alreadyFound) }.show()
+                    .setMessage(detail).setPositiveButton("К списку") { _, _ -> showCatalogPage(page, codes, alreadyFound, replica) }.show()
             }
         }
-        page.cursor?.let { next -> dialog.setPositiveButton("Дальше") { _, _ -> readCatalog(codes, next, found) } }
+        page.cursor?.let { next -> dialog.setPositiveButton("Дальше") { _, _ -> readCatalog(codes, next, found, replica) } }
         dialog.show()
     }
     private fun applyReply(original:Job,reply:Job):Boolean {
