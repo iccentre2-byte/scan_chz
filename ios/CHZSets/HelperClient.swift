@@ -196,6 +196,13 @@ struct CatalogSnapshot: Codable, Sendable {
     let entries: [CatalogRecord]
     var format = 1
 
+    func markingCodes() -> Set<String> {
+        entries.reduce(into: Set<String>()) { codes, entry in
+            codes.insert(entry.setCode)
+            codes.formUnion(entry.children)
+        }
+    }
+
     func search(_ input: [String], cursor: String?) throws -> CatalogPage {
         var codes: [String] = []
         for raw in input {
@@ -222,6 +229,11 @@ struct CatalogSnapshot: Codable, Sendable {
         let next = found.count > 25 ? found[24].id : nil
         return CatalogPage(items: Array(found.prefix(25)), cursor: next, searched: codes)
     }
+}
+
+func catalogCameraMark(_ code: String?, known: Set<String>?) -> CodeMark {
+    guard let code, let known else { return .waiting }
+    return known.contains(code) ? .rejected : .accepted
 }
 
 final class HelperClient {

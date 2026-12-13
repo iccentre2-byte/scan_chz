@@ -61,17 +61,21 @@ internal class CameraScanDialog(
     private val onIdentifyBoxes: ((List<String>) -> Unit)? = null,
     private val onProfileGtin: ((String) -> Unit)? = null,
     private val onCatalogCodes: ((List<String>) -> Unit)? = null,
+    private val catalogKnownCodes: Set<String>? = null,
+    private val onPairingQr: ((String) -> String?)? = null,
     private val onTestMode: () -> Unit = {},
     private val onWorkingDraft: (String?, List<String>) -> Unit = { _, _ -> },
 ) {
     private val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
-    val temporaryMode get() = onIdentifyBoxes != null || onProfileGtin != null || onCatalogCodes != null
+    val temporaryMode get() = onIdentifyBoxes != null || onProfileGtin != null || onCatalogCodes != null || onPairingQr != null
+    private val qrFormats get() = onProfileGtin != null || onPairingQr != null
     private val catalogCodes = linkedSetOf<String>()
+    private var rejectedPairing: Pair<String, String>? = null
     private val binding = ActivityCameraScanBinding.inflate(activity.layoutInflater)
     private val executor = Executors.newSingleThreadExecutor()
     private val stillExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(SHOTS_PER_SERIES))
     private val stillDecoder = object : ThreadLocal<Pair<CameraStillFrame, CameraFrameDecoder>>() {
-        override fun initialValue() = CameraStillFrame() to CameraFrameDecoder(profileFormats = onProfileGtin != null)
+        override fun initialValue() = CameraStillFrame() to CameraFrameDecoder(profileFormats = qrFormats)
     }
     private val mainExecutor = ContextCompat.getMainExecutor(activity)
     private val transformFactory = ImageProxyTransformFactory().apply {
@@ -150,6 +154,7 @@ internal class CameraScanDialog(
         binding.cameraBack.setOnClickListener { dismiss() }
         if (temporaryMode) {
             binding.cameraTitle.text = when {
+                onPairingQr != null -> "QR подключения помощника"
                 onCatalogCodes != null -> "Сканировать пачки"
                 onProfileGtin != null -> "Считать GTIN"
                 else -> "Удаление набора"
@@ -262,7 +267,7 @@ internal class CameraScanDialog(
     private fun bindCamera(cameraProvider: ProcessCameraProvider) {
         detachCamera()
         val decoder = try {
-            CameraFrameDecoder(profileFormats = onProfileGtin != null)
+            CameraFrameDecoder(profileFormats = qrFormats)
         } catch (_: LinkageError) {
             cameraFailed("На этом устройстве не удалось запустить распознавание Data Matrix.")
             return
@@ -619,15 +624,30 @@ internal class CameraScanDialog(
 
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
         val codes = visible.map { it.decodedKey } + earlierCodes
+        onPairingQr?.let { accept ->
+            val pairing = codes.filterNotNull().map(Codes::withoutPrefix).filter { it.startsWith("CZPAIR1:") }.distinct()
+            val message = when {
+                pairing.size > 1 -> "Оставьте в кадре один QR помощника."
+                pairing.size == 1 -> {
+                    val code = pairing.single()
+                    val error = rejectedPairing?.takeIf { it.first == code }?.second ?: accept(code) ?: return
+                    rejectedPairing = code to error
+                    error
+                }
+                codes.any { it != null } -> "Нужен QR из окна подключения помощника ПК."
+                else -> null
+            }
+            binding.codeOverlay.update(visible)
+            aimAtUnreadCode(visible)
+            if (message == null) render() else binding.cameraStatus.text = message
+            return
+        }
         if (onCatalogCodes != null) {
             fun code(raw: String?) = raw?.let { runCatching { Codes.normalize(it) }.getOrNull() }
             codes.mapNotNull(::code).forEach { if (catalogCodes.size < 50) catalogCodes.add(it) }
             binding.codeOverlay.update(visible.map { detection ->
-                detection.copy(state = when {
-                    detection.decodedKey == null -> CameraCodeState.UNREAD
-                    code(detection.decodedKey) in catalogCodes -> CameraCodeState.READ
-                    else -> CameraCodeState.REJECTED
-                })
+                val normalized = code(detection.decodedKey)
+                detection.copy(state = catalogCameraColor(normalized?.takeIf { it in catalogCodes }, catalogKnownCodes))
             })
             aimAtUnreadCode(visible)
             render()
@@ -731,10 +751,23 @@ internal class CameraScanDialog(
     }
 
     private fun render() {
+        if (onPairingQr != null) {
+            binding.cameraSave.visibility = View.GONE
+            binding.cameraStatus.text = cameraError ?: "Наведите камеру на QR подключения в помощнике ПК."
+            return
+        }
         if (onCatalogCodes != null) {
             binding.cameraSave.isEnabled = catalogCodes.isNotEmpty()
-            binding.cameraSave.text = "Найти коды: ${catalogCodes.size}"
-            binding.cameraStatus.text = cameraError ?: "Наведите камеру на коды пачек или коробок."
+            val action = "Результаты · ${catalogCodes.size}"
+            if (binding.cameraSave.text != action) binding.cameraSave.text = action
+            val known = catalogKnownCodes
+            val status = cameraError ?: if (known == null) {
+                "Полная копия не загружена. Жёлтый — код ещё не проверен."
+            } else {
+                val present = catalogCodes.count { it in known }
+                "Красные — в базе: $present · Зелёные — нет в копии: ${catalogCodes.size - present}"
+            }
+            if (binding.cameraStatus.text != status) binding.cameraStatus.text = status
             return
         }
         if (onProfileGtin != null) {
@@ -803,4 +836,10 @@ internal class CameraScanDialog(
         photoCapture = null
         if (useCases.isNotEmpty()) provider?.unbind(*useCases)
     }
+}
+
+internal fun catalogCameraColor(code: String?, known: Set<String>?): CameraCodeState = when {
+    code == null || known == null -> CameraCodeState.UNREAD
+    code in known -> CameraCodeState.REJECTED
+    else -> CameraCodeState.READ
 }

@@ -37,6 +37,13 @@ internal data class CatalogSnapshot(
     val entries: List<CatalogEntry>,
     val format: Int = 1,
 ) {
+    fun markingCodes(): Set<String> = buildSet {
+        for (entry in entries) {
+            add(entry.setCode)
+            addAll(entry.children)
+        }
+    }
+
     fun page(raw: List<String>, cursor: String?): CatalogPage {
         val codes = raw.mapNotNull { input ->
             input.trim().replace('␝', '\u001d').takeIf { it.isNotBlank() }?.let {

@@ -18,6 +18,11 @@ class SharedCatalogTests {
         assertEquals(listOf("b"), found.items.map { it.id })
         assertEquals(listOf(pack, "NOPQRSTUVWXYZ"), found.items.single().matchedCodes)
         assertEquals(listOf("Другой ТСД"), found.items.single().sources)
+        val index = copy.markingCodes()
+        assertEquals(CameraCodeState.REJECTED, catalogCameraColor(pack, index))
+        assertEquals(CameraCodeState.READ, catalogCameraColor("010460701074001621ZZZZZZZZZZZZZ", index))
+        assertEquals(CameraCodeState.UNREAD, catalogCameraColor(pack, null))
+        assertEquals(CameraCodeState.UNREAD, catalogCameraColor(null, index))
     }
 
     @Test fun downloadsEveryPageAndRequiresTheSameRevision() {
