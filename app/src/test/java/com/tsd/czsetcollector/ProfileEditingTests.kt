@@ -23,6 +23,16 @@ class ProfileEditingTests {
         listOf("04607010740017","00"+"0".repeat(18),"GTIN=$gtin","https://example.test/?gtin=$gtin",
             "https://id.gs1.org/01/$gtin/01/$gtin","(01)${gtin}extra","01${gtin}arbitrary").forEach{raw->rejects{Codes.profileGtin(raw)}}
     }
+    @Test fun readerFramingAndRetailCodesAreFormattedForTheProfileOnly() {
+        assertEquals(gtin, Codes.profileGtin("\u001d]d2\u001d" + unit + "[GS]93SYNTHETIC"))
+        assertEquals(gtin, Codes.profileGtin("(01) $gtin (21)ABC"))
+        assertEquals(gtin, Codes.profileGtin("]E0" + gtin.drop(1)))
+        assertEquals("00000096385074", Codes.profileGtin("96385074"))
+        assertEquals("00036000291452", Codes.profileGtin("036000291452"))
+        assertEquals(gtin, Codes.profileGtin("https://id.gs1.org/%30%31/" + gtin.drop(1)))
+        rejects { Codes.normalize("96385074") }
+        rejects { Codes.profileGtin("036000291453") }
+    }
     @Test fun rowsKeepQuantitiesAndCompositionValidationRemainsStrict() {
         assertEquals(mapOf(gtin to 6),ProfileEditing.composition(listOf(CompositionRow(unit,"6"))))
         rejects{ProfileEditing.composition(listOf(CompositionRow(gtin,"0")))}

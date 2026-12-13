@@ -26,9 +26,9 @@ internal data class MatrixFrame(
 internal object NativeDataMatrix {
     init { System.loadLibrary("chz_datamatrix") }
 
-    fun read(frame: MatrixFrame, crop: Rect, detail: Boolean): List<CameraDetection> {
+    fun read(frame: MatrixFrame, crop: Rect, detail: Boolean, profileFormats: Boolean): List<CameraDetection> {
         return readWindow(frame.pixels, frame.rowStride, frame.pixelStride, crop.left, crop.top, crop.width(), crop.height(),
-            frame.rotation, detail).mapNotNull { result ->
+            frame.rotation, detail, profileFormats).mapNotNull { result ->
             val points = result.corners
             if (points[0] == points[4] && points[1] == points[5]) null
             else CameraDetection(points, decodedText(result.bytes))
@@ -56,7 +56,7 @@ internal object NativeDataMatrix {
     external fun copyLuminance(bitmap: Bitmap, buffer: ByteBuffer, left: Int, top: Int, width: Int, height: Int): Boolean
 
     private external fun readWindow(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, left: Int, top: Int,
-        width: Int, height: Int, rotation: Int, detail: Boolean): Array<NativeMatrixResult>
+        width: Int, height: Int, rotation: Int, detail: Boolean, profileFormats: Boolean): Array<NativeMatrixResult>
 
     private external fun readRectified(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, left: Int, top: Int,
         width: Int, height: Int, rotation: Int, mapping: FloatArray): ByteArray?

@@ -59,14 +59,15 @@ internal class CameraScanDialog(
     private val onSave: (CameraSession, List<String>) -> Result<CameraSession?>,
     private val onDismiss: () -> Unit,
     private val onIdentifyBoxes: ((List<String>) -> Unit)? = null,
+    private val onProfileGtin: ((String) -> Unit)? = null,
 ) {
     private val dialog = Dialog(activity, android.R.style.Theme_Material_NoActionBar)
-    val identifyingBoxes get() = onIdentifyBoxes != null
+    val temporaryMode get() = onIdentifyBoxes != null || onProfileGtin != null
     private val binding = ActivityCameraScanBinding.inflate(activity.layoutInflater)
     private val executor = Executors.newSingleThreadExecutor()
     private val stillExecutor = ThreadPoolExecutor(2, 2, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(SHOTS_PER_SERIES))
     private val stillDecoder = object : ThreadLocal<Pair<CameraStillFrame, CameraFrameDecoder>>() {
-        override fun initialValue() = CameraStillFrame() to CameraFrameDecoder()
+        override fun initialValue() = CameraStillFrame() to CameraFrameDecoder(profileFormats = onProfileGtin != null)
     }
     private val mainExecutor = ContextCompat.getMainExecutor(activity)
     private val transformFactory = ImageProxyTransformFactory().apply {
@@ -143,13 +144,12 @@ internal class CameraScanDialog(
         binding.preview.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
         binding.preview.scaleType = PreviewView.ScaleType.FIT_CENTER
         binding.cameraBack.setOnClickListener { dismiss() }
-        if (onIdentifyBoxes != null) {
-            binding.cameraTitle.text = "Удаление набора"
-            binding.cameraPhotoMode.visibility = View.GONE
+        if (temporaryMode) {
+            binding.cameraTitle.text = if (onProfileGtin != null) "Считать GTIN" else "Удаление набора"
+            if (onIdentifyBoxes != null) binding.cameraPhotoMode.visibility = View.GONE
             binding.liveMode.visibility = View.GONE
             binding.cameraCount.visibility = View.GONE
             binding.cameraReset.visibility = View.GONE
-            binding.cameraStatus.text = "Наведите камеру на код коробки собранного набора."
         }
         binding.cameraPhotoMode.isChecked = photoMode
         binding.cameraPhotoMode.setOnCheckedChangeListener { _, enabled ->
@@ -246,7 +246,7 @@ internal class CameraScanDialog(
     private fun bindCamera(cameraProvider: ProcessCameraProvider) {
         detachCamera()
         val decoder = try {
-            CameraFrameDecoder()
+            CameraFrameDecoder(profileFormats = onProfileGtin != null)
         } catch (_: LinkageError) {
             cameraFailed("На этом устройстве не удалось запустить распознавание Data Matrix.")
             return
@@ -603,6 +603,25 @@ internal class CameraScanDialog(
 
     private fun displayFrame(visible: List<CameraDetection>, earlierCodes: List<String> = emptyList()) {
         val codes = visible.map { it.decodedKey } + earlierCodes
+        onProfileGtin?.let { accepted ->
+            fun gtin(raw: String?) = raw?.let { runCatching { Codes.profileGtin(it) }.getOrNull() }
+            val values = codes.mapNotNull(::gtin).distinct()
+            binding.codeOverlay.update(visible.map { detection ->
+                detection.copy(state = when {
+                    detection.decodedKey == null -> CameraCodeState.UNREAD
+                    gtin(detection.decodedKey) in values && values.size == 1 -> CameraCodeState.READ
+                    else -> CameraCodeState.REJECTED
+                })
+            })
+            aimAtUnreadCode(visible)
+            when {
+                values.size == 1 -> accepted(values.single())
+                values.size > 1 -> binding.cameraStatus.text = "Оставьте в кадре один нужный код."
+                codes.any { it != null } -> binding.cameraStatus.text = "В считанном коде нет корректного GTIN."
+                else -> render()
+            }
+            return
+        }
         onIdentifyBoxes?.let { identify ->
             binding.codeOverlay.update(visible.map {
                 it.copy(state = if (it.decodedKey == null) CameraCodeState.UNREAD else CameraCodeState.READ)
@@ -679,6 +698,11 @@ internal class CameraScanDialog(
     }
 
     private fun render() {
+        if (onProfileGtin != null) {
+            binding.cameraSave.visibility = View.GONE
+            binding.cameraStatus.text = cameraError ?: "Наведите камеру на один код ЧЗ или товарный штрихкод."
+            return
+        }
         if (onIdentifyBoxes != null) {
             binding.cameraSave.visibility = View.GONE
             binding.cameraStatus.text = cameraError ?: "Наведите камеру на код коробки собранного набора."
