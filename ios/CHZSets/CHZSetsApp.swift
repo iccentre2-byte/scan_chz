@@ -210,6 +210,9 @@ private struct QueueView: View {
     @State private var showArchive = false
     @State private var bulkRunning = false
     @State private var removing = false
+    @State private var scanningHelper = false
+    @State private var pairingEntries: [String] = []
+    @State private var transferStatus: String?
 
     private var scoped: [QueueEntry] {
         switch scope {
@@ -228,6 +231,12 @@ private struct QueueView: View {
 
     private var visible: [QueueEntry] {
         scoped.filter { $0.archived == showArchive }
+    }
+
+    private var ready: [QueueEntry] { visible.filter(\.canRemove) }
+
+    private var transferBlocked: Bool {
+        bulkRunning || store.activeRequest != nil || store.storageIssue != nil
     }
 
     var body: some View {
@@ -259,9 +268,18 @@ private struct QueueView: View {
                     }.pickerStyle(.segmented)
                     Text("Наборов: \(scoped.count) · в списке: \(visible.count)").font(.subheadline)
                     if !showArchive {
-                        Button("Передать готовые из списка на ПК") { transferReady() }
-                            .disabled(bulkRunning || store.activeRequest != nil || store.helper == nil ||
-                                      !visible.contains(where: \.canRemove))
+                        Button("Передать готовые из списка на ПК") {
+                            requestTransfer(ready.reversed().map(\.id))
+                        }
+                        .disabled(transferBlocked || ready.isEmpty)
+                        if bulkRunning {
+                            ProgressView(transferStatus ?? "Связь с помощником…")
+                        } else if let transferStatus {
+                            Text(transferStatus).font(.footnote).foregroundStyle(.secondary)
+                        } else if store.helper == nil && !ready.isEmpty {
+                            Text("Для первой передачи понадобится QR подключения помощника на ПК.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
                     }
                     if visible.isEmpty { Text("В этом списке пока нет наборов.").foregroundStyle(.secondary) }
                     ForEach(visible) { entry in
@@ -274,12 +292,9 @@ private struct QueueView: View {
                         if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(.secondary) }
                         if !showArchive {
                             Button(entry.canRemove ? "Передать на ПК" : "Обновить статус") {
-                                Task {
-                                    do { try await store.sync(entry.id) }
-                                    catch { notice = error.localizedDescription }
-                                }
+                                requestTransfer([entry.id])
                             }
-                            .disabled(bulkRunning || store.activeRequest != nil)
+                            .disabled(transferBlocked)
                             .buttonStyle(.bordered)
                         }
                     }
@@ -296,21 +311,45 @@ private struct QueueView: View {
             }
             .onChange(of: scope) { selectedSession = nil }
             .fullScreenCover(isPresented: $removing) { RemoveCollectedSetView() }
+            .sheet(isPresented: $scanningHelper, onDismiss: { pairingEntries = [] }) {
+                QRInput(title: "QR помощника", types: [.qr]) { value in
+                    _ = try HelperConfig.readQR(value)
+                    transfer(pairingEntries, pairingCode: value)
+                }
+            }
             .chzNotice($notice)
         }
     }
 
-    private func transferReady() {
+    private func requestTransfer(_ ids: [String]) {
+        guard !transferBlocked, !ids.isEmpty else { return }
+        if store.helper == nil {
+            transferStatus = nil
+            pairingEntries = ids
+            scanningHelper = true
+        } else {
+            transfer(ids)
+        }
+    }
+
+    private func transfer(_ ids: [String], pairingCode: String? = nil) {
+        guard !transferBlocked, !ids.isEmpty else { return }
         bulkRunning = true
-        let pending = visible.filter(\.canRemove).reversed()
+        transferStatus = pairingCode == nil ? nil : "Подключаю помощника…"
         Task {
             defer { bulkRunning = false }
-            for entry in pending {
-                do { try await store.sync(entry.id) }
-                catch {
-                    notice = error.localizedDescription
-                    return
+            var completed = 0
+            do {
+                if let pairingCode { try await store.pair(pairingCode) }
+                for id in ids {
+                    transferStatus = ids.count == 1 ? "Связь с помощником…" : "Передано на ПК: \(completed) из \(ids.count)"
+                    try await store.sync(id)
+                    completed += 1
                 }
+                transferStatus = ids.count == 1 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+            } catch {
+                transferStatus = ids.count == 1 || completed == 0 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+                notice = error.localizedDescription
             }
         }
     }
