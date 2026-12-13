@@ -381,6 +381,7 @@ private struct SharedCatalogView: View {
     @State private var loading = false
     @State private var scanning = false
     @State private var searchSnapshot: CatalogSnapshot?
+    @State private var scanSnapshot: CatalogSnapshot?
 
     var body: some View {
         NavigationStack {
@@ -405,7 +406,7 @@ private struct SharedCatalogView: View {
                     TextField("Data Matrix или серийный номер", text: $input, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Найти") { search(input.split(whereSeparator: \.isNewline).map(String.init)) }
-                    Button("Камера", systemImage: "viewfinder") { scanning = true }
+                    Button("Камера", systemImage: "viewfinder") { scanSnapshot = store.sharedCatalog; scanning = true }
                     Button("Все наборы", systemImage: "arrow.clockwise") { input = ""; search([]) }
                     Button("Синхронизировать общую базу") {
                         Task {
@@ -447,7 +448,10 @@ private struct SharedCatalogView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
             .sheet(isPresented: $scanning) {
-                CatalogCamera { scanned in input = scanned.joined(separator: "\n"); search(scanned) }
+                CatalogCamera(snapshot: scanSnapshot) { scanned in
+                    input = scanned.joined(separator: "\n")
+                    search(scanned, in: scanSnapshot)
+                }
             }
             .task {
                 await store.restoreSharedCatalog()
@@ -459,10 +463,10 @@ private struct SharedCatalogView: View {
         }
     }
 
-    private func search(_ values: [String]) {
+    private func search(_ values: [String], in snapshot: CatalogSnapshot? = nil) {
         guard !loading else { return }
         guard values.count <= 50 else { notice = "За один поиск можно обработать до 50 кодов."; return }
-        searchSnapshot = store.sharedCatalog
+        searchSnapshot = snapshot ?? store.sharedCatalog
         codes = values
         load(reset: true)
     }
@@ -498,6 +502,8 @@ private struct CatalogCamera: View {
     @State private var codes: [String] = []
     @State private var message: String?
     @State private var photoMode = false
+    @State private var known: Set<String>?
+    let snapshot: CatalogSnapshot?
     let accept: ([String]) -> Void
 
     var body: some View {
@@ -507,24 +513,35 @@ private struct CatalogCamera: View {
                 CodeCamera(types: [.dataMatrix], multiple: true, photoMode: photoMode,
                            mark: scan, unavailable: { message = $0 })
                 if let message { Text(message).font(.footnote) }
-                Button("Найти коды: \(codes.count)") { accept(codes); dismiss() }
+                if let known {
+                    let present = codes.filter(known.contains).count
+                    Text("Красные — в базе: \(present) · Зелёные — нет в копии: \(codes.count - present)")
+                        .font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
+                } else {
+                    Text(snapshot == nil ? "Полная копия не загружена. Жёлтый — код ещё не проверен." : "Подготавливаю локальную копию…")
+                        .font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
+                }
+                Button("Результаты · \(codes.count)") { accept(codes); dismiss() }
                     .buttonStyle(.borderedProminent).disabled(codes.isEmpty).padding(.bottom)
             }
             .navigationTitle("Сканировать пачки")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
         }
+        .task {
+            if let snapshot { known = await Task.detached(priority: .userInitiated) { snapshot.markingCodes() }.value }
+        }
     }
 
     private func scan(_ raw: [String?]) -> [CodeMark] {
         raw.map { value in
             guard let value else { return .waiting }
-            guard let code = GS1.unit(value) else { return .rejected }
+            guard let code = GS1.unit(value) else { return .waiting }
             if !codes.contains(code) {
-                guard codes.count < 50 else { return .rejected }
+                guard codes.count < 50 else { return .waiting }
                 codes.append(code)
             }
-            return .accepted
+            return catalogCameraMark(code, known: known)
         }
     }
 }

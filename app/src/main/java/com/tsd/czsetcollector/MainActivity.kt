@@ -60,6 +60,7 @@ class MainActivity:AppCompatActivity() {
     private var catalogPollAt = 0L
     private var catalogDownloadError: String? = null
     private var catalogSearchDialog: AlertDialog? = null
+    private var catalogCameraStarting = false
     private val catalogDevice by lazy {
         prefs.getString("shared_catalog_device", null) ?: java.util.UUID.randomUUID().toString().also {
             prefs.edit().putString("shared_catalog_device", it).commit()
@@ -103,6 +104,10 @@ class MainActivity:AppCompatActivity() {
     private val catalogCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) b.root.post { openCatalogCamera() }
         else toast("Разрешите доступ к камере в настройках Android.")
+    }
+    private val pairingCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) b.root.post { openPairingCamera() }
+        else toast("Разрешите доступ к камере для QR помощника.")
     }
     private val deleteCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openDeleteCamera()
@@ -506,14 +511,12 @@ class MainActivity:AppCompatActivity() {
                 target.scan(raw);stopSoftwareScanTrigger();toast("GTIN сохранён; серийный номер исключён")
             };return
         }
-        if(pairMode){pairMode=false;pauseFlow();attempt{
-            require(raw.length<=4096){"Слишком длинный QR подключения"};val code=Codes.withoutPrefix(raw);require(code.startsWith("CZPAIR1:")){"Это не QR подключения из помощника ПК"}
-            val decoded=String(Base64.decode(code.removePrefix("CZPAIR1:"),Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING),Charsets.UTF_8)
-            val c=gson.fromJson(decoded,PcConfig::class.java);PcClient.validate(c)
-            guardDialog().setTitle("Подключить этот ПК?")
-                .setMessage("Адрес: ${c.url}\nSHA-256: ${c.pin}\n\nСверьте адрес и отпечаток с экраном ПК. КЭП не передаётся на ТСД.")
-                .setNegativeButton("Отмена",null).setPositiveButton("Подключить"){_,_->savePc(c)}.show()
-        };return}
+        if (pairMode) {
+            pairMode = false
+            pauseFlow()
+            attempt { confirmPcPairing(readPcPairing(raw)) }
+            return
+        }
         if(Codes.withoutPrefix(raw).startsWith("CZPAIR1:")){toast("Сначала нажмите «Подключить ПК» → «Сканировать QR»");return}
         if(!canReceive())return
         hideWorkKeyboard()
@@ -1082,17 +1085,26 @@ class MainActivity:AppCompatActivity() {
     }
 
     private fun openCatalogCamera() {
-        if (!foreground || cameraDialog != null) return
+        if (!foreground || cameraDialog != null || catalogCameraStarting) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             catalogCameraPermission.launch(Manifest.permission.CAMERA)
             return
         }
-        hideKeyboard()
-        val plan = CameraSession(Template(), "production", null, null, null, emptyList())
-        cameraDialog = CameraScanDialog(this, plan, null, reservedCodes = { emptySet() },
-            onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-            onSave = { _, _ -> Result.failure(IllegalStateException("Открыт поиск пачек")) },
-            onDismiss = { cameraDialog = null }, onCatalogCodes = { readCatalog(it) }).also { it.show() }
+        catalogCameraStarting = true
+        val snapshot = currentCatalogReplica()
+        scope.launch {
+            try {
+                val known = withContext(Dispatchers.Default) { snapshot?.markingCodes() }
+                if (!foreground || cameraDialog != null) return@launch
+                hideKeyboard()
+                val plan = CameraSession(Template(), "production", null, null, null, emptyList())
+                cameraDialog = CameraScanDialog(this@MainActivity, plan, null, reservedCodes = { emptySet() },
+                    onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
+                    onSave = { _, _ -> Result.failure(IllegalStateException("Открыт поиск пачек")) },
+                    onDismiss = { cameraDialog = null }, onCatalogCodes = { readCatalog(it, replica = snapshot ?: currentCatalogReplica()) },
+                    catalogKnownCodes = known).also { it.show() }
+            } finally { catalogCameraStarting = false }
+        }
     }
 
     private fun readCatalog(codes: List<String>, cursor: String? = null, alreadyFound: Set<String> = emptySet(),
@@ -1141,9 +1153,65 @@ class MainActivity:AppCompatActivity() {
         val key=EditText(this).apply{hint="Ключ подключения к ПК";setText(pc.key);inputType=129}
         val pin=EditText(this).apply{hint="SHA-256 сертификата ПК (64 символа)";setText(pc.pin)}
         listOf(url,key,pin).forEach{layout.addView(it)}
-        guardDialog().setTitle("Подключить помощник ПК").setView(layout)
-            .setNegativeButton("Отмена",null).setNeutralButton("Сканировать QR"){_,_->pairMode=true;render();toast("Отсканируйте QR из окна помощника ПК");startSoftwareScanTrigger()}
-            .setPositiveButton("Сохранить"){_,_->attempt{val c=PcConfig(url.text.toString().trim().trimEnd('/'),key.text.toString().trim(),pin.text.toString().trim());PcClient.validate(c);savePc(c)}}.show()
+        val hasCamera = packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
+        val dialog = guardDialog().setTitle("Подключить помощник ПК").setView(layout)
+            .setNegativeButton("Отмена", null)
+            .setNeutralButton(if (hasCamera) "Камера QR" else "Сканировать QR") { _, _ ->
+                b.root.post { if (hasCamera) openPairingCamera() else startHardwarePairing() }
+            }
+            .setPositiveButton("Сохранить"){_,_->attempt{val c=PcConfig(url.text.toString().trim().trimEnd('/'),key.text.toString().trim(),pin.text.toString().trim());PcClient.validate(c);savePc(c)}}.create()
+        if (hasCamera && Build.MODEL.startsWith("M3", ignoreCase = true)) {
+            layout.addView(Button(this).apply {
+                text = "QR аппаратным сканером"
+                setOnClickListener { dialog.dismiss(); b.root.post { startHardwarePairing() } }
+            })
+        }
+        dialog.show()
+    }
+
+    private fun startHardwarePairing() {
+        if (!foreground || halted || maintenance) return
+        pairMode = true
+        render()
+        toast("Отсканируйте QR из окна помощника ПК")
+        startSoftwareScanTrigger()
+    }
+
+    private fun readPcPairing(raw: String): PcConfig {
+        require(raw.length <= 4096) { "Слишком длинный QR подключения" }
+        val code = Codes.withoutPrefix(raw)
+        require(code.startsWith("CZPAIR1:")) { "Это не QR подключения из помощника ПК" }
+        val decoded = Base64.decode(code.removePrefix("CZPAIR1:"), Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+        val config = requireNotNull(gson.fromJson(String(decoded, Charsets.UTF_8), PcConfig::class.java)) { "QR подключения повреждён" }
+        PcClient.validate(config)
+        return config
+    }
+
+    private fun confirmPcPairing(config: PcConfig) {
+        guardDialog().setTitle("Подключить этот ПК?")
+            .setMessage("Адрес: ${config.url}\nSHA-256: ${config.pin}\n\nСверьте адрес и отпечаток с экраном ПК.")
+            .setNegativeButton("Отмена", null).setPositiveButton("Подключить") { _, _ -> savePc(config) }.show()
+    }
+
+    private fun openPairingCamera() {
+        if (!foreground || halted || maintenance || dialogDepth > 0 || cameraDialog != null) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            pairingCameraPermission.launch(Manifest.permission.CAMERA)
+            return
+        }
+        hideKeyboard()
+        val plan = CameraSession(Template(), "production", null, null, null, emptyList())
+        cameraDialog = CameraScanDialog(this, plan, null, reservedCodes = { emptySet() },
+            onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
+            onSave = { _, _ -> Result.failure(IllegalStateException("Открыто подключение помощника")) },
+            onDismiss = { cameraDialog = null },
+            onPairingQr = { code ->
+                runCatching { readPcPairing(code) }.fold(onSuccess = { config ->
+                    cameraDialog?.dismiss()
+                    b.root.post { if (foreground && !isFinishing) confirmPcPairing(config) }
+                    null
+                }, onFailure = { "QR подключения повреждён или содержит неверный адрес." })
+            }).also { it.show() }
     }
     private fun savePc(c:PcConfig){pc=c;prefs.edit().putString("pc_connection",gson.toJson(c)).commit();render();log("Подключение к ПК сохранено: ${c.url}")}
     private fun persist(next:Snapshot=snapshot):Boolean=try{store.save(next);true}catch(e:Exception){storageFailure(e);false}
