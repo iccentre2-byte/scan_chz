@@ -196,6 +196,8 @@ struct CatalogSnapshot: Codable, Sendable {
     let entries: [CatalogRecord]
     var format = 1
 
+    var cameraRevision: String { "\(helperPin):\(revision)" }
+
     func markingCodes() -> Set<String> {
         entries.reduce(into: Set<String>()) { codes, entry in
             codes.insert(entry.setCode)
@@ -234,6 +236,22 @@ struct CatalogSnapshot: Codable, Sendable {
 func catalogCameraMark(_ code: String?, known: Set<String>?) -> CodeMark {
     guard let code, let known else { return .waiting }
     return known.contains(code) ? .rejected : .accepted
+}
+
+struct CatalogCameraIndex: Sendable {
+    let snapshot: CatalogSnapshot
+    private let codes: Set<String>
+
+    init(_ snapshot: CatalogSnapshot) {
+        self.snapshot = snapshot
+        codes = snapshot.markingCodes()
+    }
+
+    func matching(helperPin: String?) -> Self? {
+        snapshot.helperPin == helperPin?.lowercased() ? self : nil
+    }
+
+    func mark(_ code: String?) -> CodeMark { catalogCameraMark(code, known: codes) }
 }
 
 final class HelperClient {

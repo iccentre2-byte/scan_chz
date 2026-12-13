@@ -152,13 +152,20 @@ if CommandLine.arguments.count == 2 {
     precondition(snapshot.entries.count == 2 && snapshot.devices.count == 1)
     let offline = try snapshot.search([neighborJob.setCode], cursor: nil)
     precondition(offline.items.contains { $0.id == local.id && $0.matchedCodes == [neighborJob.setCode] })
-    let cameraCodes = snapshot.markingCodes()
-    precondition(catalogCameraMark(neighborJob.setCode, known: cameraCodes) == .rejected)
-    precondition(catalogCameraMark("missing", known: cameraCodes) == .accepted)
-    precondition(catalogCameraMark(neighborJob.setCode, known: nil) == .waiting)
+    guard let foreignPack = neighborJob.children.first else { preconditionFailure("Missing fixture pack") }
+    var cameraIndex: CatalogCameraIndex?
+    precondition((cameraIndex?.mark(foreignPack) ?? .waiting) == .waiting)
+    cameraIndex = CatalogCameraIndex(snapshot)
+    precondition(cameraIndex?.matching(helperPin: fixture.pin.uppercased())?.mark(foreignPack) == .rejected)
+    precondition(cameraIndex?.mark(neighborJob.setCode) == .rejected)
+    let unknownPack = String(foreignPack.prefix(18)) + "UNKNOWN000001"
+    precondition(GS1.unit(unknownPack) == unknownPack && cameraIndex?.mark(unknownPack) == .accepted)
+    precondition(cameraIndex?.mark(nil) == .waiting)
+    precondition(cameraIndex?.matching(helperPin: nil) == nil)
     let current = try await client.downloadCatalog(previous: snapshot)
     precondition(current.downloadedAt == snapshot.downloadedAt && current.entries == snapshot.entries)
     let wrongPin = HelperConfig(url: fixture.url, key: fixture.key, pin: String(repeating: "0", count: 64))
+    precondition(cameraIndex?.matching(helperPin: wrongPin.pin) == nil)
     do {
         try await HelperClient(wrongPin).ping()
         preconditionFailure("The client accepted a certificate with the wrong pin")

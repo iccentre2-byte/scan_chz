@@ -45,6 +45,7 @@ struct CodeCamera: View {
     let multiple: Bool
     var photoMode = false
     var payload = ScanPayload.marking
+    var markRevision: String? = nil
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
     @State private var torchEnabled = false
@@ -56,7 +57,8 @@ struct CodeCamera: View {
                 PhotoSeriesCamera(types: types, payload: payload, mark: mark, unavailable: unavailable, torchEnabled: torchEnabled,
                                   torchUnavailable: reportTorchUnavailable)
             } else {
-                LiveCodeCamera(types: types, multiple: multiple, payload: payload, mark: mark, unavailable: unavailable,
+                LiveCodeCamera(types: types, multiple: multiple, payload: payload, markRevision: markRevision,
+                               mark: mark, unavailable: unavailable,
                                torchEnabled: torchEnabled, torchUnavailable: reportTorchUnavailable)
             }
         }
@@ -104,6 +106,7 @@ private struct LiveCodeCamera: UIViewControllerRepresentable {
     let types: [VNBarcodeSymbology]
     let multiple: Bool
     let payload: ScanPayload
+    let markRevision: String?
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
     let torchEnabled: Bool
@@ -127,8 +130,16 @@ private struct LiveCodeCamera: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ host: Host, context: Context) {
-        context.coordinator.parent = self
+        let coordinator = context.coordinator
+        let needsRedraw = coordinator.parent.markRevision != markRevision
+        coordinator.parent = self
         host.updateTorch(torchEnabled)
+        if needsRedraw, let scanner = host.scanner {
+            DispatchQueue.main.async { [weak coordinator, weak scanner] in
+                guard let scanner, scanner.isScanning else { return }
+                coordinator?.redraw(on: scanner)
+            }
+        }
     }
 
     static func dismantleUIViewController(_ host: Host, coordinator: Coordinator) { host.stop() }
@@ -212,6 +223,7 @@ private struct LiveCodeCamera: UIViewControllerRepresentable {
     final class Coordinator: NSObject, DataScannerViewControllerDelegate {
         var parent: LiveCodeCamera
         private var layers: [UUID: CAShapeLayer] = [:]
+        private var lastItems: [RecognizedItem] = []
 
         init(_ parent: LiveCodeCamera) { self.parent = parent }
 
@@ -229,7 +241,10 @@ private struct LiveCodeCamera: UIViewControllerRepresentable {
             parent.unavailable("Камера временно недоступна. Откройте сканер ещё раз.")
         }
 
+        func redraw(on scanner: DataScannerViewController) { draw(lastItems, on: scanner) }
+
         private func draw(_ items: [RecognizedItem], on scanner: DataScannerViewController) {
+            lastItems = items
             let codes = items.compactMap { item -> RecognizedItem.Barcode? in
                 if case .barcode(let code) = item { return code }
                 return nil
