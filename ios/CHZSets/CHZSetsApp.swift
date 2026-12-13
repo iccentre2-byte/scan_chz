@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 @main
 struct CHZSetsApp: App {
     @StateObject private var store = SetStore()
+    @Environment(\.scenePhase) private var phase
 
     var body: some Scene {
         WindowGroup {
@@ -17,6 +18,13 @@ struct CHZSetsApp: App {
             }
             .tint(.teal)
             .environmentObject(store)
+            .task(id: phase) {
+                guard phase == .active else { return }
+                while !Task.isCancelled {
+                    await store.publishCatalog()
+                    try? await Task.sleep(for: .seconds(10))
+                }
+            }
         }
     }
 }
@@ -212,7 +220,9 @@ private struct QueueView: View {
     @State private var removing = false
     @State private var scanningHelper = false
     @State private var pairingEntries: [String] = []
+    @State private var pairingUpload = false
     @State private var transferStatus: String?
+    @State private var showingCatalog = false
 
     private var scoped: [QueueEntry] {
         switch scope {
@@ -233,7 +243,7 @@ private struct QueueView: View {
         scoped.filter { $0.archived == showArchive }
     }
 
-    private var ready: [QueueEntry] { visible.filter(\.canRemove) }
+    private var ready: [QueueEntry] { visible.filter { $0.status == "LOCAL_READY" } }
 
     private var transferBlocked: Bool {
         bulkRunning || store.activeRequest != nil || store.storageIssue != nil
@@ -242,6 +252,7 @@ private struct QueueView: View {
     var body: some View {
         NavigationStack {
             List {
+                Button("Общие наборы и поиск пачек", systemImage: "magnifyingglass") { showingCatalog = true }
                 Picker("Сессия", selection: $scope) {
                     ForEach(Scope.allCases) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
@@ -269,9 +280,13 @@ private struct QueueView: View {
                     Text("Наборов: \(scoped.count) · в списке: \(visible.count)").font(.subheadline)
                     if !showArchive {
                         Button("Передать готовые из списка на ПК") {
-                            requestTransfer(ready.reversed().map(\.id))
+                            requestTransfer(ready.reversed().map(\.id), upload: true)
                         }
                         .disabled(transferBlocked || ready.isEmpty)
+                        Button("Обновить статусы списка") {
+                            requestTransfer(visible.filter { !$0.canRemove }.map(\.id), upload: false)
+                        }
+                        .disabled(transferBlocked || !visible.contains(where: { !$0.canRemove }))
                         if bulkRunning {
                             ProgressView(transferStatus ?? "Связь с помощником…")
                         } else if let transferStatus {
@@ -290,13 +305,6 @@ private struct QueueView: View {
                             .font(.caption).foregroundStyle(.secondary)
                         if let id = entry.documentID { Text("Документ \(id)").font(.caption).textSelection(.enabled) }
                         if !entry.detail.isEmpty { Text(entry.detail).font(.caption).foregroundStyle(.secondary) }
-                        if !showArchive {
-                            Button(entry.canRemove ? "Передать на ПК" : "Обновить статус") {
-                                requestTransfer([entry.id])
-                            }
-                            .disabled(transferBlocked)
-                            .buttonStyle(.bordered)
-                        }
                     }
                     .padding(.vertical, 5)
                     }
@@ -314,43 +322,173 @@ private struct QueueView: View {
             .sheet(isPresented: $scanningHelper, onDismiss: { pairingEntries = [] }) {
                 QRInput(title: "QR помощника", types: [.qr]) { value in
                     _ = try HelperConfig.readQR(value)
-                    transfer(pairingEntries, pairingCode: value)
+                    transfer(pairingEntries, upload: pairingUpload, pairingCode: value)
                 }
             }
+            .sheet(isPresented: $showingCatalog) { SharedCatalogView() }
             .chzNotice($notice)
         }
     }
 
-    private func requestTransfer(_ ids: [String]) {
+    private func requestTransfer(_ ids: [String], upload: Bool) {
         guard !transferBlocked, !ids.isEmpty else { return }
         if store.helper == nil {
             transferStatus = nil
             pairingEntries = ids
+            pairingUpload = upload
             scanningHelper = true
         } else {
-            transfer(ids)
+            transfer(ids, upload: upload)
         }
     }
 
-    private func transfer(_ ids: [String], pairingCode: String? = nil) {
+    private func transfer(_ ids: [String], upload: Bool, pairingCode: String? = nil) {
         guard !transferBlocked, !ids.isEmpty else { return }
         bulkRunning = true
-        transferStatus = pairingCode == nil ? nil : "Подключаю помощника…"
+        transferStatus = pairingCode == nil ? "Проверяю очередь…" : "Подключаю помощника…"
         Task {
             defer { bulkRunning = false }
-            var completed = 0
             do {
                 if let pairingCode { try await store.pair(pairingCode) }
-                for id in ids {
-                    transferStatus = ids.count == 1 ? "Связь с помощником…" : "Передано на ПК: \(completed) из \(ids.count)"
-                    try await store.sync(id)
-                    completed += 1
+                let result = try await store.syncQueue(ids, upload: upload) { processed in
+                    transferStatus = "Проверено наборов: \(processed) из \(ids.count)"
                 }
-                transferStatus = ids.count == 1 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+                var summary = ["Подтверждено на ПК: \(result.confirmed) из \(ids.count)."]
+                if result.ready > 0 { summary.append("Готовы к передаче: \(result.ready).") }
+                if result.failed > 0 { summary.append("Получены ошибки: \(result.failed).") }
+                if result.deferred > 0 { summary.append("Ожидают проверки: \(result.deferred).") }
+                if let error = result.firstError { summary.append(error) }
+                transferStatus = summary.joined(separator: " ")
             } catch {
-                transferStatus = ids.count == 1 || completed == 0 ? nil : "Передано на ПК: \(completed) из \(ids.count)."
+                transferStatus = nil
                 notice = error.localizedDescription
             }
+        }
+    }
+}
+
+private struct SharedCatalogView: View {
+    @EnvironmentObject private var store: SetStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var input = ""
+    @State private var codes: [String] = []
+    @State private var records: [CatalogRecord] = []
+    @State private var searched: [String] = []
+    @State private var cursor: String?
+    @State private var notice: String?
+    @State private var loading = false
+    @State private var scanning = false
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    TextField("Data Matrix или серийный номер", text: $input, axis: .vertical)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    Button("Найти") { search(input.split(whereSeparator: \.isNewline).map(String.init)) }
+                    Button("Камера", systemImage: "viewfinder") { scanning = true }
+                    Button("Все наборы", systemImage: "arrow.clockwise") { input = ""; search([]) }
+                    Button("Обновить копию этого iPhone на ПК") {
+                        Task { await store.publishCatalog(force: true); search(codes) }
+                    }
+                    if let message = store.catalogNotice { Text(message).font(.footnote) }
+                }.disabled(loading || store.helper == nil)
+                if store.helper == nil { Text("Считайте QR подключения на вкладке «Помощник».") }
+                if loading { ProgressView("Загружаю наборы…") }
+                if let notice { Text(notice).font(.footnote) }
+                ForEach(records) { result in
+                    DisclosureGroup {
+                        Text("ИНН \(result.inn) · \(result.environment == "sandbox" ? "Песочница" : "Реальный контур")")
+                        if let document = result.documentId { Text("Документ \(document)").textSelection(.enabled) }
+                        Text(result.children.joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text(result.setCode).font(.callout.monospaced())
+                            Text("\(result.statusRu ?? result.status) · \(result.sources?.joined(separator: ", ") ?? "")")
+                                .font(.caption)
+                        }
+                    }
+                }
+                if cursor != nil { Button("Показать ещё") { load(reset: false) }.disabled(loading) }
+                if cursor == nil && !loading && !searched.isEmpty {
+                    let found = Set(records.flatMap { $0.matchedCodes ?? [] })
+                    let missing = searched.filter { !found.contains($0) }
+                    if !missing.isEmpty {
+                        Section("Не найдены в общей базе") {
+                            Text(missing.joined(separator: "\n")).font(.caption).textSelection(.enabled)
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Общие наборы")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
+            .sheet(isPresented: $scanning) {
+                CatalogCamera { scanned in input = scanned.joined(separator: "\n"); search(scanned) }
+            }
+            .onAppear { if records.isEmpty && notice == nil { search([]) } }
+        }
+    }
+
+    private func search(_ values: [String]) {
+        guard !loading else { return }
+        guard values.count <= 50 else { notice = "За один поиск можно обработать до 50 кодов."; return }
+        codes = values
+        load(reset: true)
+    }
+
+    private func load(reset: Bool) {
+        guard !loading, let helper = store.helper else { return }
+        loading = true
+        notice = nil
+        if reset { records = []; cursor = nil; searched = [] }
+        Task {
+            defer { loading = false }
+            do {
+                let page = try await HelperClient(helper).readCatalog(codes: codes, cursor: cursor)
+                records.append(contentsOf: page.items)
+                cursor = page.cursor
+                searched = page.searched
+                if records.isEmpty { notice = "В общей базе ничего не найдено." }
+            } catch {
+                notice = (error as? HelperHTTPError)?.code == 404 ? "Для общей базы обновите помощник на ПК." : error.localizedDescription
+            }
+        }
+    }
+}
+
+private struct CatalogCamera: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var codes: [String] = []
+    @State private var message: String?
+    @State private var photoMode = false
+    let accept: ([String]) -> Void
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 8) {
+                Toggle("Серия снимков", isOn: $photoMode).padding(.horizontal)
+                CodeCamera(types: [.dataMatrix], multiple: true, photoMode: photoMode,
+                           mark: scan, unavailable: { message = $0 })
+                if let message { Text(message).font(.footnote) }
+                Button("Найти коды: \(codes.count)") { accept(codes); dismiss() }
+                    .buttonStyle(.borderedProminent).disabled(codes.isEmpty).padding(.bottom)
+            }
+            .navigationTitle("Сканировать пачки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
+        }
+    }
+
+    private func scan(_ raw: [String?]) -> [CodeMark] {
+        raw.map { value in
+            guard let value else { return .waiting }
+            guard let code = GS1.unit(value) else { return .rejected }
+            if !codes.contains(code) {
+                guard codes.count < 50 else { return .rejected }
+                codes.append(code)
+            }
+            return .accepted
         }
     }
 }

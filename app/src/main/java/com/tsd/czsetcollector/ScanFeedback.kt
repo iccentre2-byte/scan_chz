@@ -133,6 +133,10 @@ internal class ScanFeedback(
     fun warnBeforeProfileDeletion() = play(ToneGenerator.TONE_PROP_BEEP2, 350,
         "Внимание. Выбранный профиль и его шаблон будут удалены.")
 
+    fun warnTestMode() {
+        if (!speak(choice, "Внимание. Тестовый режим.")) speak(ScanVoice.ORIGINAL, "Внимание. Тестовый режим.")
+    }
+
     private fun play(tone: Int, durationMs: Int, text: String, queueMode: Int = TextToSpeech.QUEUE_FLUSH) {
         if (!active) return
         if (soundEnabled) runCatching { tones?.startTone(tone, durationMs) }

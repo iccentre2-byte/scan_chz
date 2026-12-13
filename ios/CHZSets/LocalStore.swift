@@ -6,6 +6,14 @@ struct SavedProfile: Codable, Equatable, Identifiable {
     var value: Profile
 }
 
+struct QueueBatchResult {
+    var confirmed = 0
+    var ready = 0
+    var failed = 0
+    var deferred = 0
+    var firstError: String?
+}
+
 private struct LocalState: Codable {
     var profiles: [SavedProfile] = []
     var queue: [QueueEntry] = []
@@ -23,6 +31,21 @@ final class SetStore: ObservableObject {
     var queue: [QueueEntry] { state.queue }
     var sessions: [CollectionSession] { state.sessions ?? [] }
     private let file: URL
+    private let catalogDevice: String = {
+        let key = "sharedCatalogDevice"
+        if let saved = UserDefaults.standard.string(forKey: key), UUID(uuidString: saved) != nil { return saved }
+        let device = UUID().uuidString.lowercased()
+        UserDefaults.standard.set(device, forKey: key)
+        return device
+    }()
+    var catalogLabel: String { "iPhone · " + catalogDevice.prefix(6) }
+    private var catalogDraft: CatalogRecord?
+    private var catalogPushing = false
+    private var lastCatalog: [CatalogRecord]?
+    private var lastCatalogHelper: HelperConfig?
+    private var catalogRetry = Date.distantPast
+    private var catalogPublished = Date.distantPast
+    @Published private(set) var catalogNotice: String?
 
     init() {
         let directory = URL.applicationSupportDirectory.appendingPathComponent("CHZSets", isDirectory: true)
@@ -193,38 +216,118 @@ final class SetStore: ObservableObject {
         try await HelperClient(config).ping()
         try HelperKeychain.save(config)
         helper = config
+        catalogRetry = .distantPast
     }
 
-    func sync(_ id: String) async throws {
+    func setCatalogDraft(box: String?, children: [String] = [], profile: Profile? = nil) {
+        guard let box, let profile else { catalogDraft = nil; return }
+        let id = catalogDraft?.setCode == box ? catalogDraft?.id ?? UUID().uuidString : UUID().uuidString
+        catalogDraft = CatalogRecord(id: id, environment: profile.environment, inn: profile.inn,
+                                    status: "COLLECTING", setCode: box, children: children, documentId: nil)
+    }
+
+    func publishCatalog(force: Bool = false) async {
+        guard let helper, storageIssue == nil, !catalogPushing, activeRequest == nil,
+              force || Date() >= catalogRetry else { return }
+        var items = queue.map { row in
+            CatalogRecord(id: row.id, environment: row.job.environment, inn: row.job.inn,
+                          status: row.status, setCode: row.job.setCode, children: row.job.children, documentId: row.documentID)
+        }
+        if let catalogDraft { items.append(catalogDraft) }
+        guard force || lastCatalogHelper != helper || lastCatalog != items || Date().timeIntervalSince(catalogPublished) > 300 else { return }
+        catalogPushing = true
+        defer { catalogPushing = false }
+        do {
+            try await HelperClient(helper).publishCatalog(device: catalogDevice, label: catalogLabel, items: items)
+            lastCatalogHelper = helper
+            lastCatalog = items
+            catalogPublished = Date()
+            catalogNotice = "Копия устройства обновлена · \(catalogLabel)"
+        } catch is CancellationError { return }
+        catch {
+            catalogRetry = Date().addingTimeInterval(45)
+            catalogNotice = (error as? HelperHTTPError)?.code == 404 ? "Для общей базы обновите помощник на ПК." : error.localizedDescription
+        }
+    }
+
+    func syncQueue(_ ids: [String], upload: Bool, progress: (Int) -> Void) async throws -> QueueBatchResult {
         guard activeRequest == nil else { throw SetError("Дождитесь ответа помощника.") }
-        guard var item = state.queue.first(where: { $0.id == id }) else {
-            throw SetError("Запись очереди отсутствует.")
-        }
+        if let storageIssue { throw SetError(storageIssue) }
         guard let helper else { throw SetError("Сначала считайте QR подключения помощника ПК.") }
-        if let pin = item.helperPin, pin != helper.pin.lowercased() {
-            throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
-        }
-        activeRequest = id
+        activeRequest = "queue"
         defer { activeRequest = nil }
 
         let client = try HelperClient(helper)
-        let reply: HelperReply
-        if item.canRemove {
-            // Record the attempt on disk before transmitting. Restarting the app preserves the UUID.
-            item.attempted = true
-            item.helperPin = helper.pin.lowercased()
-            try replace(item)
-            reply = try await client.upload(item.job)
-        } else {
+        var result = QueueBatchResult()
+        var consecutiveConnectionErrors = 0
+        for (index, id) in ids.enumerated() {
+            try Task.checkCancellation()
             do {
-                reply = try await client.status(item.job)
+                if try await syncJob(id, upload: upload, client: client, pin: helper.pin.lowercased()) {
+                    result.confirmed += 1
+                } else { result.ready += 1 }
+                consecutiveConnectionErrors = 0
+            } catch {
+                try Task.checkCancellation()
+                result.failed += 1
+                if result.firstError == nil { result.firstError = error.localizedDescription }
+                let http = (error as? HelperHTTPError)?.code ?? 0
+                if (error as? URLError).map(HelperClient.connectionInterrupted) == true || http >= 500 {
+                    consecutiveConnectionErrors += 1
+                } else { consecutiveConnectionErrors = 0 }
+                if [401, 403].contains(http) || consecutiveConnectionErrors >= 2 {
+                    result.deferred = ids.count - index - 1
+                    progress(index + 1)
+                    break
+                }
+            }
+            progress(index + 1)
+        }
+        return result
+    }
+
+    private func syncJob(_ id: String, upload: Bool, client: HelperClient, pin: String) async throws -> Bool {
+        guard var item = state.queue.first(where: { $0.id == id }) else { throw SetError("Запись очереди отсутствует.") }
+        if let helperPin = item.helperPin, helperPin != pin {
+            throw SetError("Для проверки этого набора подключите тот помощник, которому он был передан.")
+        }
+        if !item.canRemove {
+            do {
+                let reply = try await client.status(item.job)
+                try commitReply(reply, for: item)
+                return true
             } catch let error as HelperHTTPError where error.jobMissing && item.status == "LOCAL_READY" {
                 item.attempted = false
                 item.helperPin = nil
                 try replace(item)
-                throw SetError("В очереди этого ПК набора нет. Его можно передать ещё раз.")
             }
         }
+        guard upload, item.canRemove else { return false }
+        // Persist the attempt and keep the same UUID if the helper has to look up a lost response.
+        item.attempted = true
+        item.helperPin = pin
+        try replace(item)
+        do {
+            let reply = try await client.upload(item.job)
+            try commitReply(reply, for: item)
+            return true
+        } catch let error as HelperHTTPError where error.jobMissing {
+            // The helper explicitly reported that this UUID was absent. The same UUID is idempotent.
+            do {
+                let reply = try await client.upload(item.job)
+                try commitReply(reply, for: item)
+                return true
+            } catch let retry as HelperHTTPError where retry.jobMissing {
+                item.attempted = false
+                item.helperPin = nil
+                try replace(item)
+                return false
+            }
+        }
+    }
+
+    private func commitReply(_ reply: HelperReply, for original: QueueEntry) throws {
+        var item = original
         item.status = reply.status
         item.detail = reply.detail
         item.documentID = reply.documentId

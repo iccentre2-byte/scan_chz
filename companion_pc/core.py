@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.5'
+VERSION = '1.3.6'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000

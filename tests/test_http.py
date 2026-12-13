@@ -51,6 +51,19 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(True,'/api/login-check',{'confirmed':True})[0],404)
     def test_admin_requires_secret(self):
         self.assertEqual(self.request(False,'/api/state',auth=False)[0],401)
+    def test_catalog_is_shared_only_by_authenticated_clients(self):
+        import uuid
+        entry=dict(job(),status='LOCAL_READY')
+        part=dict(device=str(uuid.uuid4()),label='ТСД',snapshot=str(uuid.uuid4()),part=0,last=True,items=[entry])
+        self.assertEqual(self.request(True,'/v1/catalog/publish',part,False)[0],401)
+        self.assertEqual(self.request(True,'/v1/catalog/publish',part)[0],200)
+        self.assertEqual(self.request(True,'/v1/catalog/read',{},False)[0],401)
+        self.assertEqual(self.request(False,'/api/catalog/read',{},False)[0],401)
+        for lan,path in ((True,'/v1/catalog/read'),(False,'/api/catalog/read')):
+            code,raw=self.request(lan,path,{'codes':[entry['children'][0]]})
+            self.assertEqual(code,200)
+            self.assertEqual(json.loads(raw)['items'][0]['setCode'],entry['setCode'])
+        self.assertEqual(self.state.store.all(),[])
     def test_admin_rejects_cross_origin(self):
         self.assertEqual(self.request(False,'/api/state',extra={'Origin':'https://evil.example'})[0],403)
     def test_admin_dns_rebinding_blocked(self):
