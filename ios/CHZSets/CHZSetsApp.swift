@@ -20,6 +20,7 @@ struct CHZSetsApp: App {
             .environmentObject(store)
             .task(id: phase) {
                 guard phase == .active else { return }
+                await store.restoreSharedCatalog()
                 while !Task.isCancelled {
                     await store.publishCatalog()
                     await store.refreshSharedCatalog()
@@ -448,7 +449,10 @@ private struct SharedCatalogView: View {
             .sheet(isPresented: $scanning) {
                 CatalogCamera { scanned in input = scanned.joined(separator: "\n"); search(scanned) }
             }
-            .onAppear { if records.isEmpty && notice == nil { search([]) } }
+            .task {
+                await store.restoreSharedCatalog()
+                if records.isEmpty && notice == nil && !loading { search([]) }
+            }
             .onChange(of: store.sharedCatalog?.revision) { _, _ in
                 if records.isEmpty && !loading { search(codes) }
             }

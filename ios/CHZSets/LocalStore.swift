@@ -50,6 +50,7 @@ final class SetStore: ObservableObject {
     @Published private(set) var catalogDownloadNotice: String?
     @Published private(set) var catalogDownloading = false
     private var catalogFileLoaded = false
+    private var catalogRestore: Task<CatalogSnapshot?, Never>?
     private var nextCatalogDownload = Date.distantPast
     private var catalogFile: URL {
         file.deletingLastPathComponent().appendingPathComponent("SharedCatalog", isDirectory: true)
@@ -263,20 +264,31 @@ final class SetStore: ObservableObject {
         }
     }
 
+    func restoreSharedCatalog() async {
+        guard !catalogFileLoaded else { return }
+        let target = catalogFile
+        if catalogRestore == nil {
+            catalogRestore = Task.detached(priority: .utility) {
+                guard let bytes = try? Data(contentsOf: target),
+                      let result = try? JSONDecoder().decode(CatalogSnapshot.self, from: bytes), result.format == 1 else { return nil as CatalogSnapshot? }
+                return result
+            }
+        }
+        let saved = await catalogRestore?.value
+        if !catalogFileLoaded {
+            downloadedCatalog = saved ?? nil
+            catalogFileLoaded = true
+        }
+        catalogRestore = nil
+    }
+
     func refreshSharedCatalog(force: Bool = false) async {
         guard !Task.isCancelled, !catalogDownloading, force || Date() >= nextCatalogDownload else { return }
         nextCatalogDownload = Date().addingTimeInterval(30)
         catalogDownloading = true
         defer { catalogDownloading = false }
+        await restoreSharedCatalog()
         let target = catalogFile
-        if !catalogFileLoaded {
-            downloadedCatalog = await Task.detached(priority: .utility) {
-                guard let bytes = try? Data(contentsOf: target),
-                      let result = try? JSONDecoder().decode(CatalogSnapshot.self, from: bytes), result.format == 1 else { return nil as CatalogSnapshot? }
-                return result
-            }.value
-            catalogFileLoaded = true
-        }
         guard !Task.isCancelled, let helper else { return }
         do {
             let previous = sharedCatalog
