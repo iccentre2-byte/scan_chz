@@ -1154,16 +1154,22 @@ class MainActivity:AppCompatActivity() {
         val pin=EditText(this).apply{hint="SHA-256 сертификата ПК (64 символа)";setText(pc.pin)}
         listOf(url,key,pin).forEach{layout.addView(it)}
         val hasCamera = packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
-        val dialog = guardDialog().setTitle("Подключить помощник ПК").setView(layout)
+        var scanAfterDismiss: (() -> Unit)? = null
+        val dialog = guardDialog(onDismiss = {
+            scanAfterDismiss?.let { startScan -> b.root.post { startScan() } }
+        }).setTitle("Подключить помощник ПК").setView(layout)
             .setNegativeButton("Отмена", null)
             .setNeutralButton(if (hasCamera) "Камера QR" else "Сканировать QR") { _, _ ->
-                b.root.post { if (hasCamera) openPairingCamera() else startHardwarePairing() }
+                scanAfterDismiss = if (hasCamera) ::openPairingCamera else ::startHardwarePairing
             }
             .setPositiveButton("Сохранить"){_,_->attempt{val c=PcConfig(url.text.toString().trim().trimEnd('/'),key.text.toString().trim(),pin.text.toString().trim());PcClient.validate(c);savePc(c)}}.create()
         if (hasCamera && Build.MODEL.startsWith("M3", ignoreCase = true)) {
             layout.addView(Button(this).apply {
                 text = "QR аппаратным сканером"
-                setOnClickListener { dialog.dismiss(); b.root.post { startHardwarePairing() } }
+                setOnClickListener {
+                    scanAfterDismiss = ::startHardwarePairing
+                    dialog.dismiss()
+                }
             })
         }
         dialog.show()
