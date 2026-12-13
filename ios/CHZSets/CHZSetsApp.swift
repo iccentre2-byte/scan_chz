@@ -381,7 +381,6 @@ private struct SharedCatalogView: View {
     @State private var loading = false
     @State private var scanning = false
     @State private var searchSnapshot: CatalogSnapshot?
-    @State private var scanSnapshot: CatalogSnapshot?
 
     var body: some View {
         NavigationStack {
@@ -406,7 +405,7 @@ private struct SharedCatalogView: View {
                     TextField("Data Matrix или серийный номер", text: $input, axis: .vertical)
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Найти") { search(input.split(whereSeparator: \.isNewline).map(String.init)) }
-                    Button("Камера", systemImage: "viewfinder") { scanSnapshot = store.sharedCatalog; scanning = true }
+                    Button("Камера", systemImage: "viewfinder") { scanning = true }
                     Button("Все наборы", systemImage: "arrow.clockwise") { input = ""; search([]) }
                     Button("Синхронизировать общую базу") {
                         Task {
@@ -448,9 +447,9 @@ private struct SharedCatalogView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
             .sheet(isPresented: $scanning) {
-                CatalogCamera(snapshot: scanSnapshot) { scanned in
+                CatalogCamera { scanned, snapshot in
                     input = scanned.joined(separator: "\n")
-                    search(scanned, in: scanSnapshot)
+                    search(scanned, in: snapshot)
                 }
             }
             .task {
@@ -499,29 +498,39 @@ private struct SharedCatalogView: View {
 
 private struct CatalogCamera: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var store: SetStore
     @State private var codes: [String] = []
     @State private var message: String?
     @State private var photoMode = false
-    @State private var known: Set<String>?
-    let snapshot: CatalogSnapshot?
-    let accept: ([String]) -> Void
+    @State private var indexed: CatalogCameraIndex?
+    let accept: ([String], CatalogSnapshot?) -> Void
+
+    private var index: CatalogCameraIndex? {
+        indexed?.matching(helperPin: store.helper?.pin)
+    }
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 8) {
                 Toggle("Серия снимков", isOn: $photoMode).padding(.horizontal)
                 CodeCamera(types: [.dataMatrix], multiple: true, photoMode: photoMode,
+                           markRevision: index?.snapshot.cameraRevision,
                            mark: scan, unavailable: { message = $0 })
                 if let message { Text(message).font(.footnote) }
-                if let known {
-                    let present = codes.filter(known.contains).count
+                if let index {
+                    let present = codes.filter { index.mark($0) == .rejected }.count
                     Text("Красные — в базе: \(present) · Зелёные — нет в копии: \(codes.count - present)")
                         .font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
                 } else {
-                    Text(snapshot == nil ? "Полная копия не загружена. Жёлтый — код ещё не проверен." : "Подготавливаю локальную копию…")
+                    Text(store.sharedCatalog != nil ? "Подготавливаю локальную копию…" :
+                        store.catalogDownloading ? "Скачиваю общую базу. Жёлтый — код ещё не проверен." :
+                        "Полная копия не загружена. Жёлтый — код ещё не проверен.")
                         .font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
+                    if !store.catalogDownloading, let warning = store.catalogDownloadNotice {
+                        Text(warning).font(.footnote).multilineTextAlignment(.center).padding(.horizontal)
+                    }
                 }
-                Button("Результаты · \(codes.count)") { accept(codes); dismiss() }
+                Button("Результаты · \(codes.count)") { accept(codes, index?.snapshot); dismiss() }
                     .buttonStyle(.borderedProminent).disabled(codes.isEmpty).padding(.bottom)
             }
             .navigationTitle("Сканировать пачки")
@@ -529,7 +538,14 @@ private struct CatalogCamera: View {
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } } }
         }
         .task {
-            if let snapshot { known = await Task.detached(priority: .userInitiated) { snapshot.markingCodes() }.value }
+            await store.restoreSharedCatalog()
+            if store.sharedCatalog == nil { await store.refreshSharedCatalog(force: true) }
+        }
+        .task(id: store.sharedCatalog?.cameraRevision) {
+            guard let snapshot = store.sharedCatalog else { return }
+            let updated = await Task.detached(priority: .userInitiated) { CatalogCameraIndex(snapshot) }.value
+            guard !Task.isCancelled, store.sharedCatalog?.cameraRevision == snapshot.cameraRevision else { return }
+            indexed = updated
         }
     }
 
@@ -541,7 +557,7 @@ private struct CatalogCamera: View {
                 guard codes.count < 50 else { return .waiting }
                 codes.append(code)
             }
-            return catalogCameraMark(code, known: known)
+            return index?.mark(code) ?? .waiting
         }
     }
 }

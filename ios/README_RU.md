@@ -1,6 +1,6 @@
 # ЧЗ: Наборы для iPhone
 
-Для версии 0.1.7 нужен iPhone с iOS 17 или новее. Для режима «Видео» нужна поддержка VisionKit. Проект открывается в Xcode на Mac. Сборка и исходники доступны в [выпуске iPhone 0.1.7](https://github.com/iccentre2-byte/scan_chz/releases/tag/ios-v0.1.7).
+Для версии 0.1.8 нужен iPhone с iOS 17 или новее. Для режима «Видео» нужна поддержка VisionKit. Проект открывается в Xcode на Mac. Сборка и исходники доступны в [выпуске iPhone 0.1.8](https://github.com/iccentre2-byte/scan_chz/releases/tag/ios-v0.1.8).
 
 ## Запуск на своём iPhone
 

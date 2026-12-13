@@ -39,7 +39,7 @@ jobs:
           xcodebuild -project ios/CHZSets.xcodeproj -target CHZSets -configuration Debug \
             -sdk iphoneos ARCHS=arm64 CODE_SIGNING_ALLOWED=NO CONFIGURATION_BUILD_DIR="$RUNNER_TEMP/chz-iphone" build
           bundle="$RUNNER_TEMP/chz-iphone/CHZSets.app"
-          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$bundle/Info.plist")" = '0.1.7'
+          test "$(/usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$bundle/Info.plist")" = '0.1.8'
           test "$(xcrun lipo -archs "$bundle/CHZSets")" = 'arm64'
           for phrase in opened assembled closed; do
             afinfo "$bundle/VoicePrompts/ru-male-$phrase.wav" > /dev/null
