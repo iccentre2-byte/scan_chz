@@ -13,8 +13,37 @@ precondition(GS1.unit(box + "11unrecognized") == nil)
 precondition(GS1.unit("01\(boxGTIN)21TOO-SHORT") == nil)
 precondition(GS1.profileGTIN("https://example.invalid/01/\(boxGTIN)/21/example") == boxGTIN)
 precondition(GS1.profileGTIN("https://example.invalid/01/\(boxGTIN)/01/\(packGTIN)") == nil)
+precondition(GS1.profileGTIN("]d2\u{1D}\(box)<GS>93SYNTHETIC") == boxGTIN)
+precondition(GS1.profileGTIN("\u{1D}]D2\u{1D}01\(boxGTIN)21long-serial-12345\u{1D}93SYNTHETIC") == boxGTIN)
+precondition(GS1.profileGTIN("(01) \(boxGTIN) (21)ABC(93)SYNTHETIC") == boxGTIN)
+precondition(GS1.profileGTIN("]E0\(boxGTIN.dropFirst())") == boxGTIN)
+precondition(GS1.profileGTIN("96385074") == "00000096385074")
+precondition(GS1.profileGTIN("036000291452") == "00036000291452")
+precondition(GS1.profileGTIN("https://example.invalid/%30%31/\(boxGTIN.dropFirst())/21/TEST") == boxGTIN)
+precondition(GS1.profileGTIN("01\(boxGTIN)99JUNK") == nil)
+precondition(GS1.profileGTIN("01\(boxGTIN.dropLast())9" + "21SERIAL") == nil)
 precondition(GS1.validINN("1234567894"))
 precondition(!GS1.validINN("1234567890"))
+
+let releaseList = Data("""
+[
+    {"tag_name":"v1.9.0","draft":false,"prerelease":false,"assets":[]},
+    {"tag_name":"ios-v0.1.9","draft":false,"prerelease":false,
+     "assets":[{"name":"CHZSets-iPhone-0.1.9-Xcode.zip","state":"uploaded"}]},
+    {"tag_name":"ios-v0.1.10","draft":false,"prerelease":false,
+     "assets":[{"name":"CHZSets-iPhone-0.1.10-Xcode.zip","state":"uploaded"}]},
+    {"tag_name":"ios-v0.2.0","draft":false,"prerelease":true,
+     "assets":[{"name":"CHZSets-iPhone-0.2.0-Xcode.zip","state":"uploaded"}]},
+    {"tag_name":"ios-v0.3.0","draft":true,"prerelease":false,
+     "assets":[{"name":"CHZSets-iPhone-0.3.0-Xcode.zip","state":"uploaded"}]},
+    {"tag_name":"ios-v0.4.0","draft":false,"prerelease":false,
+     "assets":[{"name":"CHZSets-iPhone-0.4.0-Xcode.zip","state":"new"}]}
+]
+""".utf8)
+let latest = try IOSReleaseCheck.latest(from: releaseList)
+precondition(latest == IOSReleaseVersion("0.1.10"))
+precondition(latest.releaseURL.lastPathComponent == "ios-v0.1.10")
+precondition((try? IOSReleaseCheck.latest(from: Data("[]".utf8))) == nil)
 
 let template = SetTemplate(setGtin: boxGTIN, expected: [packGTIN: 1])
 var collection = SetCollection(template: template)

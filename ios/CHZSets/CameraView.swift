@@ -23,11 +23,28 @@ enum CameraLight {
     }
 }
 
+enum ScanPayload {
+    case marking, profile
+
+    func text(from observation: VNBarcodeObservation, displayed: String?) -> String? {
+        if let bytes = observation.payloadData, let raw = String(data: bytes, encoding: .utf8) {
+            switch self {
+            case .profile:
+                if GS1.profileGTIN(raw) != nil { return raw }
+            case .marking:
+                if observation.symbology == .dataMatrix && GS1.unit(raw) != nil { return raw }
+            }
+        }
+        return displayed
+    }
+}
+
 struct CodeCamera: View {
     @Environment(\.scenePhase) private var phase
     let types: [VNBarcodeSymbology]
     let multiple: Bool
     var photoMode = false
+    var payload = ScanPayload.marking
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
     @State private var torchEnabled = false
@@ -36,10 +53,10 @@ struct CodeCamera: View {
     var body: some View {
         Group {
             if photoMode {
-                PhotoSeriesCamera(mark: mark, unavailable: unavailable, torchEnabled: torchEnabled,
+                PhotoSeriesCamera(types: types, payload: payload, mark: mark, unavailable: unavailable, torchEnabled: torchEnabled,
                                   torchUnavailable: reportTorchUnavailable)
             } else {
-                LiveCodeCamera(types: types, multiple: multiple, mark: mark, unavailable: unavailable,
+                LiveCodeCamera(types: types, multiple: multiple, payload: payload, mark: mark, unavailable: unavailable,
                                torchEnabled: torchEnabled, torchUnavailable: reportTorchUnavailable)
             }
         }
@@ -86,6 +103,7 @@ struct CodeCamera: View {
 private struct LiveCodeCamera: UIViewControllerRepresentable {
     let types: [VNBarcodeSymbology]
     let multiple: Bool
+    let payload: ScanPayload
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
     let torchEnabled: Bool
@@ -221,10 +239,7 @@ private struct LiveCodeCamera: UIViewControllerRepresentable {
                 return a.y == b.y ? a.x < b.x : a.y < b.y
             }
             let marks = parent.mark(codes.map { code in
-                if #available(iOS 17.0, *), code.observation.symbology == .dataMatrix,
-                   let raw = code.observation.payloadData, let text = String(data: raw, encoding: .utf8),
-                   GS1.unit(text) != nil { return text }
-                return code.payloadStringValue
+                parent.payload.text(from: code.observation, displayed: code.payloadStringValue)
             })
             let current = Set(codes.map(\.id))
             for id in Array(layers.keys) where !current.contains(id) {
@@ -268,13 +283,30 @@ struct QRInput: View {
     @Environment(\.dismiss) private var dismiss
     let title: String
     let types: [VNBarcodeSymbology]
+    var forProfile = false
     let accept: (String) throws -> Void
     @State private var delivered = false
     @State private var message: String?
+    @State private var photoMode = false
 
     var body: some View {
         NavigationStack {
-            CodeCamera(types: types, multiple: false, mark: scan, unavailable: { message = $0 })
+            VStack(spacing: 0) {
+                if forProfile {
+                    Picker("Камера", selection: $photoMode) {
+                        Text("Видео").tag(false)
+                        Text("Снимки").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .padding(10)
+                    .onChange(of: photoMode) { message = nil }
+                }
+                CodeCamera(types: types, multiple: false, photoMode: photoMode,
+                           payload: forProfile ? .profile : .marking, mark: scan, unavailable: { message = $0 })
+            }
+                .onAppear {
+                    if forProfile && !DataScannerViewController.isSupported { photoMode = true }
+                }
                 .overlay(alignment: .bottom) {
                     if let message {
                         Text(message).padding().frame(maxWidth: .infinity)
@@ -288,16 +320,21 @@ struct QRInput: View {
     }
 
     private func scan(_ values: [String?]) -> [CodeMark] {
-        guard !delivered, let value = values.compactMap({ $0 }).first else { return values.map { _ in .waiting } }
-        do {
-            try accept(value)
-            delivered = true
-            dismiss()
-            return values.map { _ in .accepted }
-        } catch {
-            if message != error.localizedDescription { message = error.localizedDescription }
-            return values.map { _ in .rejected }
+        guard !delivered else { return values.map { _ in .waiting } }
+        var marks = values.map { $0 == nil ? CodeMark.waiting : CodeMark.rejected }
+        for (index, value) in values.enumerated() {
+            guard let value else { continue }
+            do {
+                try accept(value)
+                delivered = true
+                marks[index] = .accepted
+                dismiss()
+                break
+            } catch {
+                if message != error.localizedDescription { message = error.localizedDescription }
+            }
         }
+        return marks
     }
 }
 

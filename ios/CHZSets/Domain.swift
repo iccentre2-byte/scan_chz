@@ -63,26 +63,44 @@ enum GS1 {
 
     static func profileGTIN(_ raw: String) -> String? {
         guard raw.utf8.count <= 4096 else { return nil }
-        let text = withoutPrefix(raw)
-        let result: String
-        if validGTIN(text) {
-            return text
-        } else if let parts = URLComponents(string: text), ["https", "http"].contains(parts.scheme ?? ""),
+        let separator = "\u{1D}"
+        let framing = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{1D}\u{FEFF}\u{02}"))
+        var text = raw.trimmingCharacters(in: framing)
+        for marker in ["<GS>", "[GS]", "{GS}", "<FNC1>", "␝", "\\u001d", "\\x1d"] {
+            text = text.replacingOccurrences(of: marker, with: separator, options: .caseInsensitive)
+        }
+        text = text.trimmingCharacters(in: framing)
+        if ["]d1", "]d2", "]e0", "]q1", "]q3", "]c1"].contains(text.prefix(3).lowercased()) {
+            text = String(text.dropFirst(3)).trimmingCharacters(in: framing)
+        }
+
+        if let gtin = paddedGTIN(text) { return gtin }
+        if let parts = URLComponents(string: text), ["https", "http"].contains(parts.scheme?.lowercased() ?? ""),
                   parts.host != nil, parts.user == nil, parts.password == nil {
-            let path = parts.percentEncodedPath.split(separator: "/")
+            let path = parts.percentEncodedPath.split(separator: "/").map { $0.removingPercentEncoding ?? "" }
             let markers = path.indices.filter { path[$0] == "01" }
             guard markers.count == 1, let marker = markers.first, marker + 1 < path.count else { return nil }
-            result = String(path[marker + 1])
-        } else if text.range(of: #"^\(01\)[0-9]{14}(?:$|\([0-9]{2,4}\)[\s\S]*)"#,
-                             options: .regularExpression) != nil {
-            result = String(text.dropFirst(4).prefix(14))
-        } else if text.range(of: #"^01[0-9]{14}(?:$|\u001D|(?:10|11|13|15|17|21|22|30|37|91|92|93)[\s\S]+)"#,
-                             options: .regularExpression) != nil {
-            result = String(text.dropFirst(2).prefix(14))
-        } else {
-            return nil
+            return paddedGTIN(path[marker + 1])
         }
-        return validGTIN(result) ? result : nil
+
+        let prefixLength: Int
+        if text.hasPrefix("(01)") { prefixLength = 4 }
+        else if text.hasPrefix("01") { prefixLength = 2 }
+        else { return nil }
+        let body = text.dropFirst(prefixLength).drop(while: { $0.isWhitespace })
+        let value = String(body.prefix(14))
+        guard validGTIN(value) else { return nil }
+        let tail = body.dropFirst(14).drop(while: { $0.isWhitespace })
+        if tail.isEmpty || tail.hasPrefix(separator) { return value }
+        let knownField = #"^(?:\([0-9]{2,4}\)|(?:10|11|13|15|17|20|21|22|30|37|91|92|93|240|241|250|310[0-9]))[\s\S]+"#
+        return String(tail).range(of: knownField, options: .regularExpression) == nil ? nil : value
+    }
+
+    private static func paddedGTIN(_ text: String) -> String? {
+        let count = text.utf8.count
+        guard [8, 12, 13, 14].contains(count), digits(text) != nil else { return nil }
+        let value = String(repeating: "0", count: 14 - count) + text
+        return validGTIN(value) ? value : nil
     }
 
     static func gtin(of unit: String) -> String { String(unit.dropFirst(2).prefix(14)) }
@@ -127,6 +145,7 @@ struct Profile: Codable, Equatable {
 }
 
 struct ProfileBackup: Codable {
+    static let maximumBytes = 16 * 1024 * 1024
     let profiles: [Profile]
     let selectedIndex: Int
 
@@ -138,7 +157,7 @@ struct ProfileBackup: Codable {
     }
 
     static func decode(_ bytes: Data) throws -> Self {
-        guard bytes.count <= 16 * 1024 * 1024 else { throw SetError("Резервная копия слишком велика.") }
+        guard bytes.count <= maximumBytes else { throw SetError("Резервная копия слишком велика.") }
         let decoder = JSONDecoder()
         let envelope = try decoder.decode(Envelope.self, from: bytes)
         guard envelope.format == "cz-profiles-backup", envelope.version == 1 else {

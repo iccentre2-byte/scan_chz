@@ -25,6 +25,8 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
     private let onFrame: @MainActor (Frame) -> Void
     private let unavailable: @MainActor (String) -> Void
     private let torchUnavailable: @MainActor () -> Void
+    private let types: [VNBarcodeSymbology]
+    private let payload: ScanPayload
     private var timer: DispatchSourceTimer?
     private var device: AVCaptureDevice?
     private var pending: [Int64] = []
@@ -33,8 +35,11 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
     private var wantsTorch = false
     private var torchIsOn = false
 
-    init(onFrame: @escaping @MainActor (Frame) -> Void, unavailable: @escaping @MainActor (String) -> Void,
+    init(types: [VNBarcodeSymbology], payload: ScanPayload,
+         onFrame: @escaping @MainActor (Frame) -> Void, unavailable: @escaping @MainActor (String) -> Void,
          torchUnavailable: @escaping @MainActor () -> Void) {
+        self.types = types
+        self.payload = payload
         self.onFrame = onFrame
         self.unavailable = unavailable
         self.torchUnavailable = torchUnavailable
@@ -150,7 +155,7 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
         let id = photo.resolvedSettings.uniqueID
         guard error == nil, let bytes = photo.fileDataRepresentation() else { complete(id, frame: nil); return }
         decoding.async { [self] in
-            let frame = autoreleasepool { Self.read(bytes, id: id) }
+            let frame = autoreleasepool { read(bytes, id: id) }
             complete(id, frame: frame)
         }
     }
@@ -190,7 +195,7 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
                                      min(4, device.maxAvailableVideoZoomFactor))
     }
 
-    private static func read(_ bytes: Data, id: Int64) -> Frame? {
+    private func read(_ bytes: Data, id: Int64) -> Frame? {
         guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
               let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = metadata[kCGImagePropertyPixelWidth] as? NSNumber,
@@ -201,15 +206,12 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
         let size = CGSize(width: rotated ? height.doubleValue : width.doubleValue,
                           height: rotated ? width.doubleValue : height.doubleValue)
         let request = VNDetectBarcodesRequest()
-        request.symbologies = [.dataMatrix]
+        request.symbologies = types
         guard (try? VNImageRequestHandler(data: bytes, orientation: orientation, options: [:]).perform([request])) != nil else { return nil }
         let observations: [VNBarcodeObservation] = request.results ?? []
         var codes: [Code] = []
         for observation in observations {
-            var value = observation.payloadStringValue
-            if let raw = observation.payloadData, let text = String(data: raw, encoding: .utf8), GS1.unit(text) != nil {
-                value = text
-            }
+            let value = payload.text(from: observation, displayed: observation.payloadStringValue)
             codes.append(Code(value: value, bounds: observation.boundingBox))
         }
         codes.sort { a, b in
@@ -221,6 +223,8 @@ private final class PhotoSeriesCapture: NSObject, AVCapturePhotoCaptureDelegate 
 }
 
 struct PhotoSeriesCamera: UIViewControllerRepresentable {
+    let types: [VNBarcodeSymbology]
+    let payload: ScanPayload
     let mark: ([String?]) -> [CodeMark]
     let unavailable: (String) -> Void
     let torchEnabled: Bool
@@ -233,7 +237,8 @@ struct PhotoSeriesCamera: UIViewControllerRepresentable {
     @MainActor
     final class Controller: UIViewController {
         var input: PhotoSeriesCamera
-        private lazy var camera = PhotoSeriesCapture(onFrame: { [weak self] in self?.draw($0) },
+        private lazy var camera = PhotoSeriesCapture(types: input.types, payload: input.payload,
+                                                    onFrame: { [weak self] in self?.draw($0) },
                                                     unavailable: { [weak self] in self?.input.unavailable($0) },
                                                     torchUnavailable: { [weak self] in self?.input.torchUnavailable() })
         private lazy var preview = AVCaptureVideoPreviewLayer(session: camera.session)
