@@ -22,7 +22,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU
+from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU, HOSTS, valid_inn, normalize_code, inspect_with_api, status_label
 from catalog import Catalog
 from signer import WindowsSigner, certificates
 from transport import setup
@@ -85,8 +85,16 @@ class State:
             result['pairing']='CZPAIR1:'+base64.urlsafe_b64encode(dumps(pair).encode()).decode().rstrip('=')
         return result
     def schedule(self, action, payload):
-        if action not in {'submit','refresh','login-check'}: raise ValidationError('Неизвестная операция')
+        if action not in {'submit','refresh','login-check','preflight','code-check'}: raise ValidationError('Неизвестная операция')
         if payload.get('confirmed') is not True: raise ValidationError('Нужно явное подтверждение на ПК')
+        if action=='code-check':
+            group=payload.get('group')
+            if not isinstance(group,dict) or set(group)!={'inn','environment','pg'} or not valid_inn(group['inn']) or group['environment'] not in HOSTS or group['pg']!='grocery':
+                raise ValidationError('Выберите корректный ИНН, контур и группу grocery')
+            raw=payload.get('codes')
+            if not isinstance(raw,list) or not 1<=len(raw)<=50: raise ValidationError('Введите 1–50 кодов')
+            payload=dict(payload,codes=list(dict.fromkeys(normalize_code(code) for code in raw)))
+            return self.enqueue_operation(action,[group],payload)
         if action=='login-check':
             group=payload.get('group')
             if not isinstance(group,dict) or set(group)!={'inn','environment','pg'}:
@@ -103,7 +111,7 @@ class State:
             if j['id'] in seen: raise ValidationError('Повтор задания')
             if not hmac.compare_digest(j['payloadHash'], str(item.get('hash',''))):
                 raise ValidationError('Состав изменился. Обновите окно и проверьте ещё раз')
-            if action=='submit' and j['status'] not in {'WAITING_SIGNATURE','BLOCKED'}:
+            if action in {'submit','preflight'} and (j['status'] not in {'WAITING_SIGNATURE','BLOCKED'} or j['documentId']):
                 raise ValidationError('В выборе есть уже отправленный набор; повторная отправка запрещена')
             seen.add(j['id']); snapshot.append(j)
         if len({(j['inn'],j['environment'],j['pg']) for j in snapshot})!=1:
@@ -115,11 +123,11 @@ class State:
         with self.op_lock:
             if any(x['state'] in ('QUEUED','RUNNING') for x in self.operations.values()):
                 raise ValidationError('Дождитесь завершения предыдущей операции')
-            self.operations[ident]={'state':'QUEUED','action':action,'total':len(snapshot),'done':0,'error':'',
+            self.operations[ident]={'state':'QUEUED','action':action,'total':len(payload['codes']) if action=='code-check' else len(snapshot),'done':0,'error':'',
                                     'stage':'login','startedAt':time.time()}
             if action=='submit':
                 self.operations[ident]['_jobIds']=tuple(job['id'] for job in snapshot)
-        try:self.worker.submit(self._run,ident,action,snapshot,signer)
+        try:self.worker.submit(self._run,ident,action,snapshot,signer,payload.get('codes'))
         except Exception:
             with self.op_lock:self.operations[ident].update(state='ERROR',error='Не удалось запустить операцию. Откройте помощник заново.')
             raise
@@ -147,7 +155,7 @@ class State:
                     if key[:2]==group[:2] and (api is None or value[0] is api):self.sessions.pop(key,None)
             self.sync_records.setdefault(group,{'lastAttempt':None,'lastSuccess':None}).update(
                 error=self.safe_error(error,api),sessionExpired=expired)
-    def _run(self, ident, action, jobs, signer):
+    def _run(self, ident, action, jobs, signer, codes=None):
         with self.op_lock:
             op=self.operations[ident]; op['state']='RUNNING'
         group=self.group_key(jobs[0]);api=None
@@ -159,9 +167,30 @@ class State:
                 api=TrueApi(first['environment']); api.authenticate(signer,first['inn'])
                 with self.sync_lock:self.sessions[key]=(api,time.time())
                 self.record_sync(group,error='',sessionExpired=False)
+                if action=='code-check':
+                    with self.op_lock:op['stage']='check'
+                    records=inspect_with_api(api,codes)
+                    local=self.store.all()
+                    results=[]
+                    for code,record in records.items():
+                        info=record.get('info') or {}
+                        matches=[{'setCode':j['setCode'],'jobId':j['id'],'status':j['status'],'inn':j['inn']}
+                                 for j in local if j['environment']==first['environment'] and (code==j['setCode'] or code in j['children'])]
+                        raw=dumps(record.get('raw'))
+                        if api.token:raw=raw.replace(api.token,'[скрыто]')
+                        results.append(dict(code=code,status=info.get('status'),statusRu=status_label(info.get('status')),
+                            statusEx=info.get('statusEx'),owner=info.get('ownerInn'),parent=info.get('parent') or info.get('parentCis'),
+                            error=self.safe_error(record['error'],api) if record.get('error') else None,
+                            matches=matches,raw=raw))
+                    self.record_sync(group,lastSuccess=time.time(),error='',sessionExpired=False)
+                    with self.op_lock:op.update(state='DONE',done=len(results),results=results,finishedAt=time.time())
+                    return
                 ids=[j['id'] for j in jobs]
                 with self.op_lock:op['stage']='submit' if action=='submit' else 'check'
-                if action=='submit':
+                if action=='preflight':
+                    failed=self.engine.check_unsent(ids,api)
+                    with self.op_lock:op.update(done=len(ids),failed=len(failed),passed=len(ids)-len(failed))
+                elif action=='submit':
                     document_id=self.engine.submit_document(ids,api,signer)
                     with self.op_lock:op.update(documentId=document_id,done=len(ids),stage='check')
                     try:
@@ -348,8 +377,18 @@ class Handler(BaseHTTPRequestHandler):
             self.response(200,stream.getvalue(),'image/svg+xml'); return
         if path=='/api/certificates' and method=='POST':
             self.read_json(); self.response(200,{'certificates':certificates()}); return
-        if path in ('/api/submit','/api/refresh','/api/login-check') and method=='POST':
+        if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check') and method=='POST':
             self.response(202,self.state.schedule(path.split('/')[-1],self.read_json())); return
+        if path=='/api/replace-child' and method=='POST':
+            body=self.read_json()
+            if body.get('confirmed') is not True: raise ValidationError('Нужно подтверждение физической замены пачки')
+            with self.state.op_lock:
+                if any(x['state'] in ('QUEUED','RUNNING') for x in self.state.operations.values()):
+                    raise ValidationError('Дождитесь завершения операции')
+                if not self.state.api_lock.acquire(blocking=False): raise ValidationError('Идёт автопроверка. Повторите замену после её завершения.')
+                try:result=self.state.store.replace_child(str(uuid.UUID(body['id'])),body['hash'],body['old'],body['new'])
+                finally:self.state.api_lock.release()
+            self.response(200,{'job':result});return
         if path=='/api/cancel' and method=='POST':
             body=self.read_json()
             if body.get('confirmed') is not True: raise ValidationError('Нужно подтверждение отмены')
