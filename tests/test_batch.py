@@ -56,10 +56,12 @@ class BatchTests(unittest.TestCase):
         with self.assertRaises(ValidationError):batch_product_bytes(repeated)
         with self.assertRaises(ValidationError):self.engine.submit_many(self.ids[:1]*2,self.api,self.signer)
         self.assertEqual(self.signer.calls,[]);self.assertEqual(self.api.sent,[])
-    def test_preflight_failure_blocks_entire_document_without_post(self):
+    def test_preflight_failure_blocks_only_affected_set_without_post(self):
         self.api.info[self.jobs[1]['children'][0]]['status']='RETIRED'
         with self.assertRaises(ValidationError):self.engine.submit_many(self.ids,self.api,self.signer)
-        self.assertEqual({j['status'] for j in self.store.all()},{'BLOCKED'})
+        self.assertEqual([j['status'] for j in self.store.get_many(self.ids)],['WAITING_SIGNATURE','BLOCKED'])
+        self.assertIn(self.jobs[1]['children'][0],self.store.get(self.ids[1])['detail'])
+        self.assertIn('RETIRED',self.store.get(self.ids[1])['detail'])
         self.assertEqual(self.signer.calls,[]);self.assertEqual(self.api.sent,[])
     def test_lost_post_response_marks_every_member_unknown_and_never_retries(self):
         self.api.fail=True

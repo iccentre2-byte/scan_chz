@@ -9,11 +9,11 @@ let messageSource='action';
 const SIGNABLE=new Set(['WAITING_SIGNATURE','BLOCKED']);
 const CHECKABLE=new Set(['WAITING_SIGNATURE','BLOCKED','SUBMITTED','PROCESSING','CHECK_REQUIRED','UNKNOWN']);
 const VIEW_LABELS={waiting:'Ожидают подписи',processing:'В обработке',processed:'Обработанные',problems:'Проблемы / отменённые'};
-const VIEW_HINTS={waiting:'Выберите наборы одного ИНН, контура и товарной группы. Они попадут в один документ ЧЗ.',processing:'Переданные наборы можно проверять без повторной отправки.',processed:'Состав этих наборов проверен. Записи сохранены в архиве и не попадают в выбор для подписи.',problems:'Отменённые и отклонённые записи сохранены. При неизвестном результате доступна проверка без повторной отправки.'};
+const VIEW_HINTS={waiting:'Выберите наборы одного ИНН, контура и товарной группы. Они попадут в один документ ЧЗ.',processing:'Переданные наборы можно проверять без повторной отправки.',processed:'Состав этих наборов проверен. Записи сохранены в архиве и не попадают в выбор для подписи.',problems:'Заблокированные наборы показывают конкретные КИЗ. Проверьте вложения повторно или замените физически проблемную пачку; отправленные документы не повторяются.'};
 const cards=new Map();
 const groupKey=j=>JSON.stringify([j.inn,j.environment,j.pg||'grocery']);
 const groupLabel=j=>`ИНН ${j.inn} · ${j.environment==='production'?'PRODUCTION':'SANDBOX'} · ${j.pg||'grocery'}`;
-const jobView=j=>SIGNABLE.has(j.status)?'waiting':j.status==='VERIFIED'?'processed':['SUBMITTING','SUBMITTED','PROCESSING','CHECK_REQUIRED'].includes(j.status)?'processing':'problems';
+const jobView=j=>j.status==='WAITING_SIGNATURE'?'waiting':j.status==='VERIFIED'?'processed':['SUBMITTING','SUBMITTED','PROCESSING','CHECK_REQUIRED'].includes(j.status)?'processing':'problems';
 const selectable=j=>(SIGNABLE.has(j.status)&&!j.documentId)||CHECKABLE.has(j.status);
 const visibleJobs=()=>jobs.filter(j=>jobView(j)===view&&(!$('groupFilter').value||groupKey(j)===$('groupFilter').value));
 const selectedJobs=()=>jobs.filter(j=>chosen.has(j.id));
@@ -41,6 +41,8 @@ function operationText(operation){
  const hasCounts=Number.isInteger(o.verified)&&Number.isInteger(o.pending);
  const allVerified=hasCounts&&o.total>0&&o.verified===o.total&&o.pending===0;
  const counts=hasCounts?`Состав подтверждён: ${o.verified}/${o.total} · ожидают проверки: ${o.pending}${o.rejected?' · отклонены: '+o.rejected:''}`:'';
+ if(o.action==='code-check')return '';
+ if(o.action==='preflight')return ['Предварительная проверка: '+(states[o.state]||o.state),o.passed!==undefined?'Готовы: '+o.passed+' · проблемные: '+o.failed:'',o.error||''].filter(Boolean).join(' · ');
  if(o.action==='submit'){
   const issue=o.verificationError||o.error||'';
   if(o.documentId){
@@ -54,7 +56,7 @@ function operationText(operation){
    return lines.join('\n');
   }
   const header=allVerified?'Составы выбранных наборов подтверждены; UUID этой отправки не сохранён.':o.state==='ERROR'?
-   (o.stage==='login'?'Отправка не начата: вход в ЧЗ не завершён.':'Приём документа ЧЗ не подтверждён. Проверьте текущие статусы наборов перед дальнейшими действиями.'):
+   (o.stage==='login'?'Отправка не начата: вход в ЧЗ не завершён.':(o.error||'').startsWith('Документ НЕ отправлен:')?'Документ НЕ отправлен — найдены проблемные наборы.':'Приём документа ЧЗ не подтверждён. Проверьте текущие статусы наборов перед дальнейшими действиями.'):
    active?`Отправка документа: ${stages[o.stage]||states[o.state]} · наборов: ${o.total}`:`Отправка: ${states[o.state]||o.state} · наборов: ${o.total}`;
   return [header,counts,issue?`${allVerified?'Предыдущая ошибка':'Ошибка'}: ${issue}`:''].filter(Boolean).join('\n');
  }
@@ -69,6 +71,9 @@ function updateActions(){
  const scoped=jobs.filter(j=>!$('groupFilter').value||groupKey(j)===$('groupFilter').value);
  const unsent=scoped.some(j=>SIGNABLE.has(j.status)&&!j.documentId);
  const signReason=common||(!selected.length?(unsent?'Выберите наборы на вкладке «Ожидают подписи».':'Нет наборов для подписи: отправленные и обработанные повторно не подписываются.'):!canSign?'Подписать можно только наборы, ещё не отправленные в ЧЗ.':certificate);
+ const preflightReason=common||(!canSign?'Выберите неотправленные наборы.':certificate);
+ $('preflight').disabled=!!preflightReason;$('preflight').title=preflightReason;
+ $('inspectButton').disabled=!!common||!!certificate;
  const checkReason=common||(!selected.length?(scoped.some(j=>CHECKABLE.has(j.status))?'Выберите неподтверждённые наборы для проверки.':'Нет неподтверждённых наборов для проверки.'):!canCheck?'Обработанные и отменённые наборы не требуют проверки.':certificate);
  const cancelReason=common||(!selected.length?(unsent?'Выберите наборы, ещё не отправленные в ЧЗ.':'Нет наборов до отправки, доступных для отмены.'):!canSign?'Отменить можно только наборы до отправки в ЧЗ.':'');
  for(const [id,reason] of [['sign',signReason],['check',checkReason],['cancelUnsent',cancelReason]]){$(id).disabled=!!reason;$(id).title=reason;}
@@ -78,7 +83,7 @@ function updateActions(){
  $('loginCheck').disabled=!!syncReason;$('loginCheck').title=syncReason;$('syncActionReason').textContent=syncReason||`Проверить все неподтверждённые: ${syncGroup.pending}. Новые документы не отправляются.`;
  $('refreshView').disabled=adminExpired||refreshing;
  $('loadCertificates').disabled=adminExpired||certBusy;
- for(const id of ['sign','check','cancelUnsent','loginCheck'])$(id).setAttribute('aria-busy',String(!adminExpired&&((busy&&busyAction===id)||(working&&activeAction===id))));
+ for(const id of ['sign','check','cancelUnsent','loginCheck','preflight','inspectButton'])$(id).setAttribute('aria-busy',String(!adminExpired&&((busy&&busyAction===id)||(working&&activeAction===id))));
  $('loadCertificates').setAttribute('aria-busy',String(certBusy&&!adminExpired));
  $('refreshView').setAttribute('aria-busy',String(refreshing&&!adminExpired));
  $('adminExpired').hidden=!adminExpired;
@@ -137,17 +142,28 @@ function updateCard(j){
   card.append(meta,status,detail,documentLine);
   const details=document.createElement('details');details.append(text('summary','Проверить состав набора'));
   const expected=text('pre',''),product=text('pre','');details.append(expected,product);card.append(details);
-  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,payloadHash:null};cards.set(j.id,c);
+  const replaceBox=document.createElement('details');replaceBox.append(text('summary','Заменить проблемную пачку (только до отправки)'));
+  const oldInput=document.createElement('select'),newInput=document.createElement('input');newInput.placeholder='Новый КИЗ с физической пачки';
+  const replaceButton=text('button','Заменить локально');replaceButton.type='button';replaceBox.append(oldInput,newInput,replaceButton);card.append(replaceBox);
+  replaceButton.onclick=run(async()=>{
+   if(working||busy)throw Error('Дождитесь завершения операции');
+   const current=jobs.find(x=>x.id===j.id);if(!current||current.status!=='BLOCKED'||current.documentId)throw Error('Набор уже не доступен для замены');
+   if(!newInput.value.trim())throw Error('Отсканируйте новый КИЗ');
+   if(!confirm('Вы физически заменили пачку в наборе '+current.setCode+'? Старое задание будет отменено, новое сохранено. Документ в ЧЗ не отправляется.'))return;
+   busy=true;updateActions();try{await api('/api/replace-child',{confirmed:true,id:current.id,hash:current.payloadHash,old:oldInput.value,new:newInput.value});await refresh();message('Замена сохранена. Проверьте новое задание на вкладке «Ожидают подписи»; обновите ТСД.');}finally{busy=false;updateActions();}
+  });
+  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,replaceBox,oldInput,replaceButton,payloadHash:null};cards.set(j.id,c);
   cb.onchange=()=>{const current=jobs.find(x=>x.id===j.id);if(current)changeSelection(current,cb.checked);};
  }
  c.cb.hidden=!selectable(j);c.cb.setAttribute('aria-label','Выбрать набор '+j.setCode);
  c.title.textContent=j.setCode;
  c.meta.textContent=`${j.environment==='production'?'PRODUCTION — РЕАЛЬНЫЙ ЧЗ':'SANDBOX — ТЕСТОВЫЙ КОНТУР'} · ИНН ${j.inn} · ${j.children.length} пачек · ${j.pg||'grocery'}`;
  c.status.textContent=j.statusRu;c.status.className='status'+(j.status==='VERIFIED'?' success':['UNKNOWN','REJECTED','BLOCKED'].includes(j.status)?' error':'');
- c.detail.textContent=j.detail||'';
+ c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId;
  const count=j.documentId?jobs.filter(x=>x.documentId===j.documentId&&groupKey(x)===groupKey(j)).length:0;
  c.documentLine.hidden=!j.documentId;c.documentLine.textContent=j.documentId?`Документ ЧЗ: ${j.documentId}${count>1?` · общий для ${count} наборов`:''}`:'';
  if(c.payloadHash!==j.payloadHash){
+  c.oldInput.replaceChildren(...j.children.map(code=>{const o=text('option',code);o.value=code;return o;}));
   c.expected.textContent=Object.entries(j.template.expected).map(([g,n])=>`${g} × ${n}`).join('\n');
   c.product.textContent=JSON.stringify({participantId:j.inn,aggregationUnits:[{unitSerialNumber:j.setCode,sntins:j.children}]},null,2);
   c.payloadHash=j.payloadHash;
@@ -176,9 +192,10 @@ async function refresh(){
   syncSupported=Array.isArray(data.syncGroups);syncGroups=data.syncGroups||[];
   selectionLimit=Number.isInteger(data.selectionLimit)&&data.selectionLimit>0&&data.selectionLimit<=500?data.selectionLimit:50;
   $('version').textContent='Версия '+data.version+' · опытная сборка';$('dataDir').textContent=data.dataDir;
-  $('operations').textContent=Object.values(data.operations).map(operationText).join('\n\n');
+  $('operations').textContent=Object.values(data.operations).map(operationText).filter(Boolean).join('\n\n');
   const active=Object.values(data.operations).find(o=>['RUNNING','QUEUED'].includes(o.state));
-  working=!!active;activeAction=active?(active.action==='submit'?'sign':active.action==='login-check'?'loginCheck':'check'):null;draw();
+  drawInspect(data.operations);
+  working=!!active;activeAction=active?(active.action==='submit'?'sign':active.action==='login-check'?'loginCheck':active.action==='preflight'?'preflight':active.action==='code-check'?'inspectButton':'check'):null;draw();
   if(messageSource==='refresh')message('',false,'none');
  }catch(error){working=false;activeAction=null;throw error;}finally{refreshing=false;updateActions();}
 }
@@ -187,12 +204,12 @@ async function perform(action){
  const selected=selectedJobs();const thumb=$('certificates').value;
  if(!selected.length)throw Error('Выберите хотя бы один набор');if(!thumb)throw Error('Выберите сертификат УКЭП');
  if(new Set(selected.map(groupKey)).size!==1)throw Error('Выберите одну организацию, один контур и одну товарную группу');
- if(action==='submit'&&selected.some(j=>!SIGNABLE.has(j.status)||j.documentId))throw Error('Есть уже отправленные наборы. Для них используйте «Проверить», а не повторную отправку.');
+ if(['submit','preflight'].includes(action)&&selected.some(j=>!SIGNABLE.has(j.status)||j.documentId))throw Error('Есть уже отправленные наборы. Для них используйте «Проверить», а не повторную отправку.');
  if(action==='refresh'&&selected.some(j=>!CHECKABLE.has(j.status)))throw Error('Для проверки выберите переданные наборы с неподтверждённым результатом.');
  const c=certs.find(c=>c.thumbprint===thumb);
  const msg=`${action==='submit'?'ПОДПИСАТЬ И ОТПРАВИТЬ в ЧЗ':'Проверить в ЧЗ (без повторной отправки)'}\nНаборов: ${selected.length}${action==='submit'?' · один общий документ':''}\nИНН: ${selected[0].inn}\nКонтур: ${selected[0].environment}\nТоварная группа: ${selected[0].pg||'grocery'}\nСертификат: ${c?.subject||thumb}\n\n${action==='submit'?'Это не черновик. Вы проверили состав и действительно подтверждаете отправку?':'Будет выполнен вход по УКЭП и чтение сведений. Продолжить?'}`;
  if(!confirm(msg))return;
- busy=true;busyAction=action==='submit'?'sign':'check';updateActions();
+ busy=true;busyAction=action==='submit'?'sign':action==='preflight'?'preflight':'check';updateActions();
  try{await api('/api/'+action,{confirmed:true,thumbprint:thumb,items:selected.map(j=>({id:j.id,hash:j.payloadHash}))});working=true;activeAction=busyAction;message('Операция запущена. При запросе введите PIN в окне КриптоПро.');await refresh();}finally{busy=false;busyAction=null;updateActions();}
 }
 async function showQr(){
@@ -219,7 +236,7 @@ $('loadCertificates').onclick=run(async()=>{
  }finally{certBusy=false;updateActions();}
 });
 $('certificates').onchange=()=>{const c=certs.find(c=>c.thumbprint===$('certificates').value);$('certDetail').textContent=c?'Отпечаток: '+c.thumbprint:'';updateActions();};
-$('sign').onclick=run(()=>perform('submit'));$('check').onclick=run(()=>perform('refresh'));
+$('preflight').onclick=run(()=>perform('preflight'));$('sign').onclick=run(()=>perform('submit'));$('check').onclick=run(()=>perform('refresh'));
 $('refreshView').onclick=run(refresh);
 $('backup').onclick=run(async()=>message('Копия сохранена: '+(await api('/api/backup',{})).path));
 for(const name of Object.keys(VIEW_LABELS))$('tab-'+name).onclick=()=>{view=name;chosen.clear();draw();message('Раздел изменён; выбор снят. Отметьте наборы в этом разделе.');};
@@ -287,3 +304,29 @@ if ($('catalogForm')) {
  $('catalogAll').onclick=()=>{if(loading)return;$('catalogCodes').value='';codes=[];findCatalog(true);};
  $('catalogNext').onclick=()=>findCatalog(false);
 }
+
+let inspectShown='';
+function drawInspect(operations){
+ const entry=Object.entries(operations).filter(([,o])=>o.action==='code-check').at(-1);
+ if(!entry)return;
+ const [id,o]=entry,signature=id+':'+o.state+':'+o.done;
+ if(signature===inspectShown)return;
+ inspectShown=signature;$('inspectStatus').textContent=o.error||('Проверка КИЗ: '+o.state+' '+o.done+'/'+o.total);
+ const root=$('inspectResults');root.replaceChildren();
+ for(const result of o.results||[]){
+  const card=text('article','','job');card.append(text('h3',result.code,'mono'),text('p',result.error||('Фактический статус: '+result.statusRu+' ('+(result.status||'нет поля')+')'),result.error?'error':'status'),
+   text('p','Владелец (ИНН): '+(result.owner||'не возвращён')+' · Особое состояние: '+(result.statusEx||'нет сведений')+' · Родитель: '+(result.parent||'не указан'),'mono'));
+  for(const match of result.matches)card.append(text('p','Набор в очереди: '+match.setCode+' · '+match.status,'mono'));
+  const raw=document.createElement('details');raw.append(text('summary','Ответ ЧЗ'),text('pre',result.raw));card.append(raw);root.append(card);
+ }
+}
+$('inspectButton').onclick=run(async()=>{
+ if(working||busy)throw Error('Дождитесь завершения операции');
+ const selected=selectedSyncGroup(),inn=$('inspectInn').value.trim()||selected?.inn,environment=$('inspectEnv').value||selected?.environment;
+ const codes=$('inspectCodes').value.split(/\r?\n/).filter(x=>x.trim());const thumb=$('certificates').value;
+ if(!inn||!environment||!thumb||!codes.length||codes.length>50)throw Error('Укажите ИНН, контур, сертификат и 1–50 кодов');
+ if(!confirm('Запросить сведения о '+codes.length+' КИЗ через ЧЗ, ИНН '+inn+' ('+environment+')? Документы не отправляются.'))return;
+ busy=true;busyAction='inspectButton';updateActions();
+ try{await api('/api/code-check',{confirmed:true,thumbprint:thumb,group:{inn,environment,pg:'grocery'},codes});$('inspectStatus').textContent='Проверка запущена';await refresh();}
+ finally{busy=false;busyAction=null;updateActions();}
+});

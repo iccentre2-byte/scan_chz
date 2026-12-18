@@ -3,3 +3,5 @@
 
 .sync-box{padding:14px 16px;margin:14px 0;background:#f3f7fa;border:1px solid #d8e1e7;border-radius:8px}.sync-box h3{margin:0 0 8px;font-size:18px}#actionReasons{white-space:pre-line;font-size:14px}#syncStatus{max-height:330px}
 #operations{white-space:pre-wrap}
+
+.issue-detail{white-space:pre-wrap;overflow-wrap:anywhere}.job select,.job input:not([type=checkbox]){max-width:100%;margin:5px 0}.job .error{font-weight:600}

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.7'
+VERSION = '1.3.8'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
@@ -240,6 +240,31 @@ class Store:
             c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
             c.execute('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',(ident,time.time(),'CANCELLED_LOCAL','Локальная отмена до отправки'))
         return self.get(ident)
+    def replace_child(self, ident, expected_hash, old, new):
+        """Local correction: retain old UUID as cancelled; create a new job atomically."""
+        old,new=normalize_code(old),normalize_code(new)
+        if old==new: raise ValidationError('Новый код совпадает со старым')
+        with self.lock,self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute('SELECT * FROM jobs WHERE id=?',(ident,)).fetchone()
+            if not row or row['digest']!=expected_hash or row['state']!='BLOCKED' or row['document_id']:
+                raise ValidationError('Заменять можно только вложение заблокированного неотправленного набора')
+            j=json.loads(row['payload'])
+            if old not in j['children']: raise ValidationError('Старый КИЗ отсутствует в составе')
+            j['children']=[new if code==old else code for code in j['children']]
+            j['id']=str(uuid.uuid4());j=validate_job(j)
+            other=c.execute('SELECT job_id FROM reservations WHERE environment=? AND code=?',(j['environment'],new)).fetchone()
+            if other: raise ValidationError('Новый КИЗ уже зарезервирован другим заданием: '+other[0])
+            now=time.time()
+            detail='Локальная замена КИЗ: '+old+' → '+new+'; новое задание '+j['id']
+            c.execute("UPDATE jobs SET state='CANCELLED_LOCAL',detail=?,updated=? WHERE id=?",(detail,now,ident))
+            c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
+            payload=dumps(j); digest=hashlib.sha256(payload.encode()).hexdigest()
+            c.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',(j['id'],payload,digest,'WAITING_SIGNATURE','Создано исправленное задание. В ЧЗ не отправлено.',None,now))
+            c.executemany('INSERT INTO reservations VALUES(?,?,?)',[(j['environment'],code,j['id']) for code in [j['setCode']]+j['children']])
+            c.executemany('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',[(ident,now,'CANCELLED_LOCAL',detail),(j['id'],now,'WAITING_SIGNATURE','Замена из '+ident)])
+        return self.get(j['id'])
+
     def change_many(self, jobs, state, detail='', document_id=None, allowed=None):
         """Commit every batch member before POST, or change none of them."""
         if state not in STATES or not jobs: raise ValidationError('Неверное состояние или пустой документ')
@@ -309,22 +334,32 @@ class TrueApi:
         if not isinstance(token,str) or not token or '\r' in token or '\n' in token:
             raise ApiError('Не получен токен True API. Проверьте регистрацию, полномочия сертификата и выбранный ИНН.')
         self.token=token
-    def codes(self, codes: list[str], pg='grocery') -> dict[str,dict]:
+    def inspect_codes(self, codes: list[str], pg='grocery') -> dict[str,dict]:
+        """Read-only endpoint. Retain the per-code API envelope including errors."""
         result={}
         for start in range(0,len(codes),100):
-            raw=self.call('POST','/cises/info?'+parse.urlencode({'pg':pg}),codes[start:start+100])
-            if not isinstance(raw,list): raise ApiError('Неожиданный формат /cises/info. Проверка остановлена')
+            chunk=codes[start:start+100]
+            raw=self.call('POST','/cises/info?'+parse.urlencode({'pg':pg}),chunk)
+            if not isinstance(raw,list): raise ApiError('Неожиданный формат /cises/info')
             for item in raw:
                 if not isinstance(item,dict): raise ApiError('Неверный элемент /cises/info')
                 info=item.get('cisInfo')
-                if not isinstance(info,dict):
-                    raise ApiError('Код недоступен: '+str(item)[:1500])
-                cis=info.get('cis') or item.get('requestedCis')
-                if not isinstance(cis,str): raise ApiError('В ответе нет идентификатора кода')
-                result[normalize_code(cis)]=info
-        missing=set(codes)-result.keys()
-        if missing: raise ApiError(f'Не получены сведения о {len(missing)} кодах. Отправки нет')
+                requested=item.get('requestedCis')
+                actual=info.get('cis') if isinstance(info,dict) else None
+                try: cis=normalize_code(requested or actual)
+                except ValidationError as e: raise ApiError('Ответ ЧЗ не удалось связать с запрошенным КИЗ') from e
+                if cis not in chunk or cis in result: raise ApiError('ЧЗ вернул чужой или дублирующийся КИЗ')
+                if actual and normalize_code(actual)!=cis: raise ApiError('Идентификаторы в ответе ЧЗ не совпадают')
+                result[cis]={'info':info if isinstance(info,dict) else None,'raw':item,
+                             'error':None if isinstance(info,dict) else 'ЧЗ не вернул сведения о коде: '+dumps(item)}
+            for code in chunk:
+                result.setdefault(code,{'info':None,'raw':None,'error':'ЧЗ не вернул этот код в ответе'})
         return result
+    def codes(self, codes: list[str], pg='grocery') -> dict[str,dict]:
+        records=self.inspect_codes(codes,pg)
+        for code,record in records.items():
+            if record['error']: raise ApiError('КИЗ '+code+': '+record['error'][:1500])
+        return {code:r['info'] for code,r in records.items()}
     def document_info(self, ident: str, pg='grocery'):
         ident=str(uuid.UUID(ident))
         return self.call('GET',f'/doc/{ident}/info?'+parse.urlencode({'pg':pg}),version=4)
@@ -344,30 +379,50 @@ def child_codes(info: dict) -> set[str] | None:
     return set(result)
 
 
+STATUS_CODE_RU={'INTRODUCED':'В обороте','APPLIED':'Нанесён','EMITTED':'Эмитирован',
+                'RETIRED':'Выбыл','WRITTEN_OFF':'Списан'}
+
+def status_label(value):
+    return STATUS_CODE_RU.get(value,str(value)) if isinstance(value,str) else 'не возвращён'
+
+def preflight_errors(job, records):
+    """Collect ALL failures, with exact parent/child code and actual status."""
+    j=validate_job(job); errors=[]
+    for code in [j['setCode']]+j['children']:
+        is_set=code==j['setCode']; role='КИН' if is_set else 'КИЗ'
+        record=records.get(code,{})
+        info=record.get('info')
+        def add(reason):
+            errors.append(f'{role} {code} · {reason}')
+        if not isinstance(info,dict):
+            add(record.get('error') or 'Нет сведений от ЧЗ'); continue
+        status=info.get('status')
+        expected='APPLIED' if is_set else 'INTRODUCED'
+        if status!=expected:
+            add(f'Требуется «{status_label(expected)}»; фактически: {status_label(status)} ({status or "нет поля status"})')
+        if is_set and info.get('ownerInn')!=j['inn']: add('Код набора не принадлежит вашему ИНН; владелец: '+str(info.get('ownerInn')))
+        expected_type='SET' if is_set else 'UNIT'
+        if info.get('packageType')!=expected_type and info.get('packType')!=expected_type:
+            add('Требуется тип '+expected_type+'; фактически: '+str(info.get('packageType') or info.get('packType')))
+        if is_set and info.get('emissionType')!='LOCAL': add('Тип эмиссии должен быть LOCAL; фактически: '+str(info.get('emissionType')))
+        parent=info.get('parent') or info.get('parentCis')
+        if parent: add('Уже вложен в агрегат: '+str(parent))
+        if is_set:
+            try:
+                if child_codes(info): add('Набор уже содержит вложения')
+            except (ApiError,ValidationError) as e: add(str(e))
+        if info.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
+            add('Особое состояние: '+str(info.get('statusEx')))
+    return errors
+
+def inspect_with_api(api,codes):
+    # The fallback allows in-process fake APIs used by tests.
+    if hasattr(api,'inspect_codes'): return api.inspect_codes(codes)
+    return {code:{'info':info,'raw':info,'error':None} for code,info in api.codes(codes).items()}
+
 def preflight(job: dict, info: dict[str,dict]):
-    """OSU deliberately does NOT reject children's ownerInn mismatch.
-    True API still decides whether OSU exception applies to the actual codes.
-    This pilot handles purchased, already introduced grocery units only.
-    """
-    j=validate_job(job); parent=info[j['setCode']]
-    if parent.get('ownerInn')!=j['inn']: raise ValidationError('Код НАБОРА не принадлежит вашему ИНН')
-    if parent.get('packageType')!='SET' and parent.get('packType')!='SET':
-        raise ValidationError('Код верхнего уровня не является набором SET')
-    if parent.get('status')!='APPLIED': raise ValidationError('Код набора должен быть «Нанесён» (APPLIED)')
-    if parent.get('emissionType')!='LOCAL': raise ValidationError('Для этого сценария тип эмиссии набора должен быть LOCAL')
-    if parent.get('parent') or parent.get('parentCis'): raise ValidationError('Набор уже вложен в агрегат')
-    if child_codes(parent): raise ValidationError('Набор уже содержит вложения')
-    if parent.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
-        raise ValidationError('Особое состояние кода набора: '+str(parent.get('statusEx')))
-    for code in j['children']:
-        i=info[code]
-        if i.get('status')!='INTRODUCED': raise ValidationError('Вложение должно быть «В обороте»: '+code[-6:])
-        if i.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
-            raise ValidationError('Проверьте особое состояние пачки: '+str(i.get('statusEx')))
-        if i.get('packageType')!='UNIT' and i.get('packType')!='UNIT':
-            raise ValidationError('В набор бакалеи допускаются только единицы товара UNIT')
-        if i.get('parent') or i.get('parentCis'):
-            raise ValidationError('Пачка уже вложена в другой агрегат: '+code[-6:])
+    errors=preflight_errors(job,{k:{'info':v} for k,v in info.items()})
+    if errors: raise ValidationError('КИН набора '+job['setCode']+'\n'+'\n'.join(errors))
 
 
 def verify_set(job: dict, info: dict[str,dict]) -> None:
@@ -397,23 +452,42 @@ class Engine:
     def submit_many(self, idents: list[str], api: TrueApi, signer):
         self.submit_document(idents,api,signer)
         return self.refresh_many(idents,api)
+    def check_unsent(self, idents, api):
+        """Read only in ЧЗ; update individual queue rows, never sign/submit."""
+        jobs=self.store.get_many(idents);validate_batch(jobs)
+        if any(j['status'] not in {'WAITING_SIGNATURE','BLOCKED'} or j['documentId'] for j in jobs):
+            raise ValidationError('Предварительно проверяются только неотправленные наборы')
+        records=inspect_with_api(api,[code for j in jobs for code in [j['setCode']]+j['children']])
+        failed=[]
+        for j in jobs:
+            issues=preflight_errors(j,records)
+            if issues:
+                detail='КИН набора '+j['setCode']+'\n'+'\n'.join(issues)
+                state='BLOCKED'
+                failed.append({'setCode':j['setCode'],'errors':issues})
+            else:
+                detail='Предварительная проверка ЧЗ пройдена. Ожидает подписи; не отправлен.'
+                state='WAITING_SIGNATURE'
+            if j['status']!=state or j.get('detail')!=detail:
+                self.store.change(j['id'],state,detail,allowed={'WAITING_SIGNATURE','BLOCKED'})
+        return failed
+
     def submit_document(self, idents: list[str], api: TrueApi, signer):
         """Return after the document ID is saved. Checking its result is a separate operation."""
         jobs=self.store.get_many(idents)
         validate_batch(jobs)
         if any(j['status'] not in {'WAITING_SIGNATURE','BLOCKED'} or j['documentId'] for j in jobs):
             raise ValidationError('Повторная отправка запрещена. Сначала проверка существующего документа')
-        try:
-            info=api.codes([code for j in jobs for code in [j['setCode']]+j['children']])
-            for j in jobs: preflight(j,info)
-            content=batch_product_bytes(jobs)
-            signature=signer.sign(content,detached=True)
-            envelope=make_envelope(content,signature)
-            if len(dumps(envelope).encode('utf-8'))>MAX_BYTES:
-                raise ValidationError('Подписанный документ слишком большой; выберите меньше наборов')
-        except Exception as e:
-            self.store.change_many(jobs,'BLOCKED',str(e),allowed={'WAITING_SIGNATURE','BLOCKED'})
-            raise
+        failed=self.check_unsent(idents,api)
+        if failed:
+            raise ValidationError(f'Документ НЕ отправлен: проблемных наборов {len(failed)} из {len(jobs)}. '
+                                  f'Остальные {len(jobs)-len(failed)} ожидают подписи. '
+                                  'Откройте «Проблемы / отменённые» — там полные КИЗ и КИН.')
+        content=batch_product_bytes(jobs)
+        signature=signer.sign(content,detached=True)
+        envelope=make_envelope(content,signature)
+        if len(dumps(envelope).encode('utf-8'))>MAX_BYTES:
+            raise ValidationError('Подписанный документ слишком большой; выберите меньше наборов')
         # Persist BEFORE starting POST. Never auto-retry this operation.
         self.store.change_many(jobs,'SUBMITTING',f'Подписан общий документ: {len(jobs)} наборов. Начата отправка.',allowed={'WAITING_SIGNATURE','BLOCKED'})
         try:
