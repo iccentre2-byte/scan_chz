@@ -32,6 +32,27 @@ class DiagnosticTests(unittest.TestCase):
             self.assertIn('not found',records[b]['error'])
             self.assertIn('не вернул',records[c]['error'])
             self.assertTrue(call.call_args.args[1].startswith('/cises/info?'))
+    def test_saved_problem_codes_survive_long_diagnostics_and_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'queue.sqlite3'
+            store=Store(path)
+            j=job()
+            gtin=j['children'][0][2:16]
+            j['children']=[cis(gtin,i) for i in range(500)]
+            j['template']['expected']={gtin:len(j['children'])}
+            row=store.enqueue(j)
+            first,last=j['children'][0],j['children'][-1]
+            store.change(row['id'],'BLOCKED',f"КИН {j['setCode']} · ошибка\nКИЗ {first} · выбыл\nКИЗ {first} · указан агрегат")
+            self.assertEqual(store.all(include_problem_codes=True)[0]['problemCodes'],[first])
+            records=infos(j)
+            records[j['setCode']]['status']='RETIRED'
+            for code in j['children']: records[code]['status']='RETIRED'
+            Engine(store).check_unsent([row['id']],SimpleNamespace(codes=lambda codes: records))
+            saved=Store(path).all(include_problem_codes=True)[0]
+            self.assertNotIn(last,saved['detail'])
+            self.assertEqual(saved['problemCodes'],j['children'])
+            Store(path).cancel_unsent(row['id'],row['payloadHash'])
+            self.assertNotIn('problemCodes',Store(path).all(include_problem_codes=True)[0])
     def test_replacement_atomic_keeps_original_and_reservations(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=Store(Path(tmp)/'queue.sqlite3')
@@ -58,6 +79,7 @@ class DiagnosticTests(unittest.TestCase):
                 result=state.public_operations()[op['operationId']]
                 self.assertEqual(result['state'],'DONE')
                 self.assertEqual(result['results'][0]['status'],'RETIRED')
+                self.assertTrue(result['results'][0]['problemKiz'])
                 self.assertEqual(result['results'][0]['matches'][0]['setCode'],j['setCode'])
                 self.assertEqual(state.store.get(j['id']),j)
                 self.assertEqual(call.call_count,1)

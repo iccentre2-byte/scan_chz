@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.8'
+VERSION = '1.3.9'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
@@ -165,6 +165,8 @@ class Store:
               job_id TEXT NOT NULL, PRIMARY KEY(environment,code));
             CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY AUTOINCREMENT,
               job_id TEXT, time REAL, state TEXT, detail TEXT);
+            CREATE TABLE IF NOT EXISTS job_problem_codes(job_id TEXT PRIMARY KEY,
+              updated REAL NOT NULL, codes TEXT NOT NULL);
             ''')
             # A crash during POST is never permission to repeat it.
             c.execute("UPDATE jobs SET state='UNKNOWN',detail='ПК был закрыт во время отправки. Сначала проверка ЧЗ.' WHERE state='SUBMITTING'")
@@ -212,10 +214,23 @@ class Store:
             rows={r['id']:r for r in c.execute('SELECT * FROM jobs WHERE id IN ('+','.join('?' for _ in idents)+')',idents)}
         if any(i not in rows for i in idents): raise KeyError('Задание не найдено')
         return [self._view(rows[i]) for i in idents]
-    def all(self) -> list[dict]:
+    def all(self, *, include_problem_codes=False) -> list[dict]:
         with self.connect() as c:
-            return [self._view(r) for r in c.execute('SELECT * FROM jobs ORDER BY updated DESC')]
-    def change(self, ident, state, detail='', document_id=None, allowed=None):
+            if not include_problem_codes:
+                return [self._view(r) for r in c.execute('SELECT * FROM jobs ORDER BY updated DESC')]
+            rows=c.execute('''SELECT jobs.*, diagnostics.codes AS problem_codes FROM jobs
+                LEFT JOIN job_problem_codes AS diagnostics ON jobs.id=diagnostics.job_id
+                AND jobs.updated=diagnostics.updated ORDER BY jobs.updated DESC''')
+            result=[]
+            for row in rows:
+                job=self._view(row)
+                if job['status']=='BLOCKED' and not job['documentId']:
+                    saved=row['problem_codes']
+                    job['problemCodes']=(json.loads(saved) if saved is not None else
+                                         problem_codes_from_issues(job['children'], job['detail'].splitlines()))
+                result.append(job)
+            return result
+    def change(self, ident, state, detail='', document_id=None, allowed=None, *, problem_codes=None):
         if state not in STATES: raise ValidationError('Неверное состояние')
         with self.lock,self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -224,8 +239,13 @@ class Store:
             if allowed is not None and row['state'] not in allowed:
                 raise ValidationError('Действие запрещено в состоянии '+row['state'])
             doc=document_id or row['document_id']
+            now=time.time()
             c.execute('UPDATE jobs SET state=?,detail=?,document_id=?,updated=? WHERE id=?',
-                      (state,str(detail)[:16000],doc,time.time(),ident))
+                      (state,str(detail)[:16000],doc,now,ident))
+            if problem_codes is not None:
+                c.execute('''INSERT INTO job_problem_codes(job_id,updated,codes) VALUES(?,?,?)
+                    ON CONFLICT(job_id) DO UPDATE SET updated=excluded.updated,codes=excluded.codes''',
+                    (ident,now,dumps(problem_codes)))
             c.execute('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',
                       (ident,time.time(),state,str(detail)[:16000]))
         return self.get(ident)
@@ -385,32 +405,55 @@ STATUS_CODE_RU={'INTRODUCED':'В обороте','APPLIED':'Нанесён','EMI
 def status_label(value):
     return STATUS_CODE_RU.get(value,str(value)) if isinstance(value,str) else 'не возвращён'
 
+def problem_codes_from_issues(children, issues):
+    reported=set()
+    for issue in issues:
+        prefix, separator, _=issue.partition(' · ')
+        if separator and prefix.startswith('КИЗ '): reported.add(prefix[4:])
+    return [code for code in children if code in reported]
+
+def pack_code_issues(record):
+    info=record.get('info')
+    if not isinstance(info,dict): return [record.get('error') or 'Нет сведений от ЧЗ']
+    issues=[]
+    status=info.get('status')
+    if status!='INTRODUCED':
+        issues.append(f'Требуется «В обороте»; фактически: {status_label(status)} ({status or "нет поля status"})')
+    if info.get('packageType')!='UNIT' and info.get('packType')!='UNIT':
+        issues.append('Требуется тип UNIT; фактически: '+str(info.get('packageType') or info.get('packType')))
+    parent=info.get('parent') or info.get('parentCis')
+    if parent: issues.append('Уже вложен в агрегат: '+str(parent))
+    if info.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
+        issues.append('Особое состояние: '+str(info.get('statusEx')))
+    return issues
+
 def preflight_errors(job, records):
     """Collect ALL failures, with exact parent/child code and actual status."""
     j=validate_job(job); errors=[]
     for code in [j['setCode']]+j['children']:
-        is_set=code==j['setCode']; role='КИН' if is_set else 'КИЗ'
         record=records.get(code,{})
+        if code!=j['setCode']:
+            errors.extend(f'КИЗ {code} · {reason}' for reason in pack_code_issues(record))
+            continue
         info=record.get('info')
         def add(reason):
-            errors.append(f'{role} {code} · {reason}')
+            errors.append(f'КИН {code} · {reason}')
         if not isinstance(info,dict):
             add(record.get('error') or 'Нет сведений от ЧЗ'); continue
         status=info.get('status')
-        expected='APPLIED' if is_set else 'INTRODUCED'
+        expected='APPLIED'
         if status!=expected:
             add(f'Требуется «{status_label(expected)}»; фактически: {status_label(status)} ({status or "нет поля status"})')
-        if is_set and info.get('ownerInn')!=j['inn']: add('Код набора не принадлежит вашему ИНН; владелец: '+str(info.get('ownerInn')))
-        expected_type='SET' if is_set else 'UNIT'
+        if info.get('ownerInn')!=j['inn']: add('Код набора не принадлежит вашему ИНН; владелец: '+str(info.get('ownerInn')))
+        expected_type='SET'
         if info.get('packageType')!=expected_type and info.get('packType')!=expected_type:
             add('Требуется тип '+expected_type+'; фактически: '+str(info.get('packageType') or info.get('packType')))
-        if is_set and info.get('emissionType')!='LOCAL': add('Тип эмиссии должен быть LOCAL; фактически: '+str(info.get('emissionType')))
+        if info.get('emissionType')!='LOCAL': add('Тип эмиссии должен быть LOCAL; фактически: '+str(info.get('emissionType')))
         parent=info.get('parent') or info.get('parentCis')
         if parent: add('Уже вложен в агрегат: '+str(parent))
-        if is_set:
-            try:
-                if child_codes(info): add('Набор уже содержит вложения')
-            except (ApiError,ValidationError) as e: add(str(e))
+        try:
+            if child_codes(info): add('Набор уже содержит вложения')
+        except (ApiError,ValidationError) as e: add(str(e))
         if info.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
             add('Особое состояние: '+str(info.get('statusEx')))
     return errors
@@ -468,8 +511,9 @@ class Engine:
             else:
                 detail='Предварительная проверка ЧЗ пройдена. Ожидает подписи; не отправлен.'
                 state='WAITING_SIGNATURE'
-            if j['status']!=state or j.get('detail')!=detail:
-                self.store.change(j['id'],state,detail,allowed={'WAITING_SIGNATURE','BLOCKED'})
+            if issues or j['status']!=state or j.get('detail')!=detail:
+                codes=problem_codes_from_issues(j['children'],issues) if issues else None
+                self.store.change(j['id'],state,detail,allowed={'WAITING_SIGNATURE','BLOCKED'},problem_codes=codes)
         return failed
 
     def submit_document(self, idents: list[str], api: TrueApi, signer):

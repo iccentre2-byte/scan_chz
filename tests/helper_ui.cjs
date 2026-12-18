@@ -5,11 +5,14 @@ class Element{
  replaceChildren(...nodes){for(const node of [...this.children])this.removeChild(node);this.append(...nodes);}
  insertBefore(node,before){if(node.parentNode)node.parentNode.removeChild(node);const index=before?this.children.indexOf(before):-1;if(index===-1)this.append(node);else{this.children.splice(index,0,node);node.parentNode=this;}}
  removeChild(node){const index=this.children.indexOf(node);assert(index!==-1);this.children.splice(index,1);node.parentNode=null;}
+ remove(){this.parentNode?.removeChild(this);}
+ click(){downloads.push({filename:this.download,blob:objectUrls.get(this.href)});}
  setAttribute(key,value){this.attributes[key]=value;}
  get options(){return this.children;}
 }
 const elements=new Map();
-const document={getElementById:id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},createElement:tag=>new Element(tag),activeElement:null};
+const document={getElementById:id=>{if(!elements.has(id))elements.set(id,new Element());return elements.get(id);},createElement:tag=>new Element(tag),activeElement:null,body:new Element('body')};
+const downloads=[],objectUrls=new Map();
 let state={version:'test',dataDir:'LOCAL TEST',operations:{},jobs:[]},calls=[],prompts=[],fetchMode='',removedKey=false;
 let timerId=0;const timers=new Map();
 function stateReply(){
@@ -17,7 +20,7 @@ function stateReply(){
  for(const j of state.jobs){const id=JSON.stringify([j.inn,j.environment,j.pg]);if(!groups.has(id))groups.set(id,{inn:j.inn,environment:j.environment,pg:j.pg,pending:0,session:'missing',requiresLogin:true,lastAttempt:null,lastSuccess:null,error:''});if(['WAITING_SIGNATURE','BLOCKED','SUBMITTED','PROCESSING','CHECK_REQUIRED','UNKNOWN'].includes(j.status))groups.get(id).pending++;}
  state.syncGroups=[...groups.values()].map(group=>{const items=state.jobs.filter(j=>j.inn===group.inn&&j.environment===group.environment&&j.pg===group.pg);return{...group,total:items.length,verified:items.filter(j=>j.status==='VERIFIED').length,allVerified:items.every(j=>j.status==='VERIFIED')};});return state;
 }
-const context=vm.createContext({document,location:{hash:'',pathname:'/'},sessionStorage:{getItem:()=>null,setItem:()=>{},removeItem:()=>{removedKey=true;}},history:{replaceState:()=>{}},URL:{},AbortController,setInterval:()=>{},setTimeout:(callback,ms)=>{timers.set(++timerId,{callback,ms});return timerId;},clearTimeout:id=>timers.delete(id),console,confirm:msg=>{prompts.push(msg);return true;},fetch:async(path,options)=>{
+const context=vm.createContext({document,location:{hash:'',pathname:'/'},sessionStorage:{getItem:()=>null,setItem:()=>{},removeItem:()=>{removedKey=true;}},history:{replaceState:()=>{}},Blob,URL:{createObjectURL:blob=>{const id=String(downloads.length);objectUrls.set(id,blob);return id;},revokeObjectURL:id=>objectUrls.delete(id)},AbortController,setInterval:()=>{},setTimeout:(callback,ms)=>{timers.set(++timerId,{callback,ms});return timerId;},clearTimeout:id=>timers.delete(id),console,confirm:msg=>{prompts.push(msg);return true;},fetch:async(path,options)=>{
  calls.push({path,body:options?.body?JSON.parse(options.body):null});
  if(fetchMode==='hang:'+path)return new Promise(()=>{});
  if(fetchMode==='network:'+path)throw new TypeError('Failed to fetch');
@@ -68,6 +71,21 @@ const $=id=>document.getElementById(id);
  fetchMode='hang:/api/state';const pending=run('refresh()');assert.strictEqual(run('refreshing'),true);assert.strictEqual(timers.size,1);[...timers.values()][0].callback();await assert.rejects(pending,/не ответил вовремя/);assert.strictEqual(run('refreshing'),false);assert.strictEqual($('refreshView').disabled,false);assert.strictEqual(run('working'),false);
  fetchMode='hang:/api/login-check';const before=calls.filter(c=>c.path==='/api/login-check').length;const pendingLogin=$('loginCheck').onclick();assert.strictEqual(run('busy'),true);assert.strictEqual($('loginCheck').attributes['aria-busy'],'true');[...timers.values()][0].callback();await pendingLogin;assert.strictEqual(run('busy'),false);assert.strictEqual(calls.filter(c=>c.path==='/api/login-check').length,before+1);assert($('message').textContent.includes('Запрос не повторялся'));
  fetchMode='hang:/api/certificates';const pendingCerts=$('loadCertificates').onclick();assert.strictEqual(run('certBusy'),true);assert.strictEqual([...timers.values()][0].ms,190000);[...timers.values()][0].callback();await pendingCerts;assert.strictEqual(run('certBusy'),false);assert.strictEqual($('loadCertificates').disabled,false);
+ fetchMode='';
+ const firstProblem={...make('first','BLOCKED'),problemCodes:['code!+?','code!+?']};
+ const secondProblem={...make('second','BLOCKED'),problemCodes:['other%/']};
+ state.jobs=[firstProblem,secondProblem,{...make('outside','BLOCKED','2222222222'),problemCodes:['outside']}];
+ await run('refresh()');$('tab-problems').onclick();
+ $('groupFilter').value=run('groupKey(jobs[0])');$('groupFilter').onchange();
+ $('exportProblemKiz').onclick();assert.strictEqual(downloads.at(-1).filename,'problemnye-kiz-ochered.txt');
+ assert.strictEqual(await downloads.at(-1).blob.text(),'code!+?\r\nother%/\r\n');
+ const selectedProblem=run("cards.get('second').cb");selectedProblem.checked=true;selectedProblem.onchange();
+ $('exportProblemKiz').onclick();assert.strictEqual(await downloads.at(-1).blob.text(),'other%/\r\n');
+ state.operations={scan:{state:'DONE',action:'code-check',done:2,total:2,results:[
+  {code:'pack',matches:[],problemKiz:true},{code:'set',matches:[],problemKiz:false}]}};
+ await run('refresh()');$('exportInspectedKiz').onclick();
+ assert.strictEqual(await downloads.at(-1).blob.text(),'pack\r\n');
+ state.operations={};await run('refresh()');assert.strictEqual($('exportInspectedKiz').disabled,true);
  fetchMode='401';await $('refreshView').onclick();assert.strictEqual(run('adminExpired'),true);assert.strictEqual(run('working'),false);assert.strictEqual(run('refreshing'),false);assert.strictEqual(removedKey,true);for(const id of ['sign','check','cancelUnsent']){assert.strictEqual($(id).disabled,true);assert($(id).title.includes('Start_PC.cmd'));assert.strictEqual($(id).attributes['aria-busy'],'false');}
  const callsBefore=calls.length;await run('refresh()');assert.strictEqual(calls.length,callsBefore);assert.strictEqual($('adminExpired').hidden,false);
  const css=fs.readFileSync(require('path').join(__dirname,'../companion_pc/web/style.css'),'utf8');assert(!/button:disabled\{[^}]*cursor:wait/.test(css));assert(css.includes('button[aria-busy="true"]{cursor:progress}'));
