@@ -22,7 +22,7 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
-from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU, HOSTS, valid_inn, normalize_code, inspect_with_api, status_label
+from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU, HOSTS, valid_inn, normalize_code, inspect_with_api, status_label, pack_code_issues
 from catalog import Catalog
 from signer import WindowsSigner, certificates
 from transport import setup
@@ -176,12 +176,14 @@ class State:
                         info=record.get('info') or {}
                         matches=[{'setCode':j['setCode'],'jobId':j['id'],'status':j['status'],'inn':j['inn']}
                                  for j in local if j['environment']==first['environment'] and (code==j['setCode'] or code in j['children'])]
+                        is_pack=any(match['setCode']!=code for match in matches) or (
+                            not matches and 'UNIT' in (info.get('packageType'),info.get('packType')))
                         raw=dumps(record.get('raw'))
                         if api.token:raw=raw.replace(api.token,'[скрыто]')
                         results.append(dict(code=code,status=info.get('status'),statusRu=status_label(info.get('status')),
                             statusEx=info.get('statusEx'),owner=info.get('ownerInn'),parent=info.get('parent') or info.get('parentCis'),
                             error=self.safe_error(record['error'],api) if record.get('error') else None,
-                            matches=matches,raw=raw))
+                            matches=matches,raw=raw,problemKiz=is_pack and bool(pack_code_issues(record))))
                     self.record_sync(group,lastSuccess=time.time(),error='',sessionExpired=False)
                     with self.op_lock:op.update(state='DONE',done=len(results),results=results,finishedAt=time.time())
                     return
@@ -250,7 +252,7 @@ class State:
                 lastAttempt=record.get('lastAttempt'),lastSuccess=record.get('lastSuccess'),error=record.get('error','')))
         return result
     def public_jobs(self):
-        return [dict(j,statusRu=STATUS_RU.get(j['status'],j['status'])) for j in self.store.all()]
+        return [dict(j,statusRu=STATUS_RU.get(j['status'],j['status'])) for j in self.store.all(include_problem_codes=True)]
     def public_operations(self,jobs=None):
         with self.op_lock: operations={k:dict(v) for k,v in self.operations.items()}
         by_id={j['id']:j for j in (self.store.all() if jobs is None else jobs)}

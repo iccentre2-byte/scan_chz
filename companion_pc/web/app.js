@@ -5,6 +5,7 @@ if(key)sessionStorage.setItem('chzAdminKey',key);
 history.replaceState(null,'',location.pathname);
 let jobs=[],certs=[],chosen=new Set(),busy=false,pairUrl=null,working=false,view='waiting',refreshing=false,selectionLimit=50;
 let syncGroups=[],syncSupported=false,adminExpired=false,certBusy=false,busyAction=null,activeAction=null;
+let inspectedProblemCodes=[];
 let messageSource='action';
 const SIGNABLE=new Set(['WAITING_SIGNATURE','BLOCKED']);
 const CHECKABLE=new Set(['WAITING_SIGNATURE','BLOCKED','SUBMITTED','PROCESSING','CHECK_REQUIRED','UNKNOWN']);
@@ -17,7 +18,16 @@ const jobView=j=>j.status==='WAITING_SIGNATURE'?'waiting':j.status==='VERIFIED'?
 const selectable=j=>(SIGNABLE.has(j.status)&&!j.documentId)||CHECKABLE.has(j.status);
 const visibleJobs=()=>jobs.filter(j=>jobView(j)===view&&(!$('groupFilter').value||groupKey(j)===$('groupFilter').value));
 const selectedJobs=()=>jobs.filter(j=>chosen.has(j.id));
+const problemExportJobs=()=>chosen.size?selectedJobs():visibleJobs();
 const text=(tag,value,css)=>{const n=document.createElement(tag);n.textContent=value;if(css)n.className=css;return n;};
+function downloadProblemCodes(codes,filename){
+ const unique=[...new Set(codes)];
+ if(!unique.length)return;
+ const url=URL.createObjectURL(new Blob([unique.join('\r\n')+'\r\n'],{type:'text/plain;charset=utf-8'}));
+ const link=document.createElement('a');link.href=url;link.download=filename;
+ document.body.append(link);link.click();link.remove();
+ setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
 async function api(path,body){
  if(adminExpired)throw Error('Эта панель относится к прежнему запуску. Откройте новую панель по ссылке из окна Start_PC.cmd.');
  const controller=new AbortController();const timeout=path==='/api/certificates'?190000:body===undefined?15000:20000;
@@ -90,6 +100,11 @@ function updateActions(){
  $('selectAll').disabled=locked||!visibleJobs().some(j=>selectable(j));
  $('selectAll').textContent=`Выбрать все подходящие (до ${selectionLimit})`;
  $('clearSelection').disabled=locked||!selected.length;
+ const exportButton=$('exportProblemKiz');
+ exportButton.hidden=view!=='problems';
+ exportButton.disabled=adminExpired||view!=='problems'||!problemExportJobs().some(job=>job.problemCodes?.length);
+ exportButton.title=chosen.size?'Из выбранных наборов':'Из всех наборов в списке';
+ $('exportInspectedKiz').disabled=adminExpired||!inspectedProblemCodes.length;
  $('selectionSummary').textContent=selected.length?`Выбрано: ${selected.length}${canSign?' · 1 документ ЧЗ':''}`:'Наборы не выбраны';
  $('selectionDocument').hidden=!canSign;
  if(canSign)$('selectedDocument').textContent=JSON.stringify({participantId:selected[0].inn,aggregationUnits:selected.map(j=>({unitSerialNumber:j.setCode,sntins:j.children}))},null,2);
@@ -239,6 +254,12 @@ $('certificates').onchange=()=>{const c=certs.find(c=>c.thumbprint===$('certific
 $('preflight').onclick=run(()=>perform('preflight'));$('sign').onclick=run(()=>perform('submit'));$('check').onclick=run(()=>perform('refresh'));
 $('refreshView').onclick=run(refresh);
 $('backup').onclick=run(async()=>message('Копия сохранена: '+(await api('/api/backup',{})).path));
+$('exportProblemKiz').onclick=()=>{
+ if(!$('exportProblemKiz').disabled)downloadProblemCodes(problemExportJobs().flatMap(job=>job.problemCodes||[]),'problemnye-kiz-ochered.txt');
+};
+$('exportInspectedKiz').onclick=()=>{
+ if(!$('exportInspectedKiz').disabled)downloadProblemCodes(inspectedProblemCodes,'problemnye-kiz-proverka.txt');
+};
 for(const name of Object.keys(VIEW_LABELS))$('tab-'+name).onclick=()=>{view=name;chosen.clear();draw();message('Раздел изменён; выбор снят. Отметьте наборы в этом разделе.');};
 $('groupFilter').onchange=()=>{chosen.clear();draw();message('Организация или контур изменены; выбор наборов снят.');};
 $('clearSelection').onclick=()=>{chosen.clear();updateActions();};
@@ -308,10 +329,14 @@ if ($('catalogForm')) {
 let inspectShown='';
 function drawInspect(operations){
  const entry=Object.entries(operations).filter(([,o])=>o.action==='code-check').at(-1);
- if(!entry)return;
+ if(!entry){
+  if(inspectShown){$('inspectResults').replaceChildren();$('inspectStatus').textContent='';}
+  inspectShown='';inspectedProblemCodes=[];return;
+ }
  const [id,o]=entry,signature=id+':'+o.state+':'+o.done;
  if(signature===inspectShown)return;
  inspectShown=signature;$('inspectStatus').textContent=o.error||('Проверка КИЗ: '+o.state+' '+o.done+'/'+o.total);
+ inspectedProblemCodes=o.state==='DONE'?(o.results||[]).filter(result=>result.problemKiz).map(result=>result.code):[];
  const root=$('inspectResults');root.replaceChildren();
  for(const result of o.results||[]){
   const card=text('article','','job');card.append(text('h3',result.code,'mono'),text('p',result.error||('Фактический статус: '+result.statusRu+' ('+(result.status||'нет поля')+')'),result.error?'error':'status'),
