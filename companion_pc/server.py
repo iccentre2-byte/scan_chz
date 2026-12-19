@@ -24,6 +24,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from core import Store, Engine, TrueApi, ValidationError, ApiError, VERSION, MAX_BYTES, MAX_SELECTION, dumps, STATUS_RU, HOSTS, valid_inn, normalize_code, inspect_with_api, status_label, pack_code_issues
 from catalog import Catalog
+from marking_drafts import MarkingDrafts
 from signer import WindowsSigner, certificates
 from transport import setup
 
@@ -59,6 +60,7 @@ class State:
         self.settings=settings; self.admin_key=secrets.token_urlsafe(32)
         self.data_dir=data_dir; self.store=Store(data_dir/'queue.sqlite3'); self.engine=Engine(self.store)
         self.catalog=Catalog(self.store)
+        self.marking_drafts=MarkingDrafts(data_dir/'marking-drafts.sqlite3')
         self.sessions={}; self.operations={}; self.op_lock=threading.RLock(); self.worker=concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.api_lock=threading.RLock(); self.stop=threading.Event(); self.advertise=advertise
         self.sync_lock=threading.RLock(); self.sync_records={}
@@ -350,6 +352,8 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/v1/ping' and method=='GET': self.response(200,{'version':VERSION,'signing':'PC confirmation required'}); return
             if path=='/v1/jobs' and method=='POST':
                 self.response(200,self.state.store.enqueue(self.read_json())); return
+            if path=='/v1/marking-drafts' and method=='POST':
+                self.response(200,self.state.marking_drafts.receive(self.read_json())); return
             if path=='/v1/catalog/publish' and method=='POST':
                 self.response(200,self.state.catalog.publish(self.read_json())); return
             if path=='/v1/catalog/read' and method=='POST':
@@ -366,6 +370,14 @@ class Handler(BaseHTTPRequestHandler):
                        'operations':self.state.public_operations(jobs),'selectionLimit':MAX_SELECTION,'dataDir':str(self.state.data_dir)}); return
         if path=='/api/catalog/read' and method=='POST':
             self.response(200,self.state.catalog.read(self.read_json())); return
+        if path=='/api/marking-drafts' and method=='GET':
+            self.response(200,{'drafts':self.state.marking_drafts.active()}); return
+        if path=='/api/marking-drafts/export' and method=='POST':
+            self.response(200,{'codes':self.state.marking_drafts.export(self.read_json()['id'])}); return
+        if path=='/api/marking-drafts/clear' and method=='POST':
+            body=self.read_json()
+            if body.get('confirmed') is not True: raise ValidationError('Нужно подтверждение очистки черновика')
+            self.state.marking_drafts.clear(body['id']); self.response(200,{'cleared':True}); return
         if path=='/api/connection' and method=='GET': self.response(200,self.state.connection()); return
         if path=='/api/pair.svg' and method=='GET':
             import qrcode

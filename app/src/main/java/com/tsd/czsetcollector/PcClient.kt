@@ -74,6 +74,21 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return parseReply(read { transport.get("/v1/jobs/$id") }, id)
     }
 
+    internal fun uploadMarkingDraft(batch: MarkingBatch): Boolean {
+        val raw = try {
+            transport.post("/v1/marking-drafts", gson.toJson(batch))
+        } catch (error: PcHttpException) {
+            if (error.code == 404) throw IllegalStateException("Обновите помощник ПК, чтобы передавать полные коды.", error)
+            throw diagnostic(error)
+        } catch (error: Exception) { throw diagnostic(error) }
+        try {
+            val reply = BackupJson.objectValue(BackupJson.parse(raw))
+            require(BackupJson.string(reply, "id", 36) == batch.id)
+            require(BackupJson.integer(reply["count"]) == batch.codes.size)
+            return BackupJson.boolean(reply["cleared"])
+        } catch (error: Exception) { throw malformed(error) }
+    }
+
     fun publishCatalog(device: String, label: String, entries: List<CatalogEntry>) {
         data class Part(val device: String, val label: String, val snapshot: String, val part: Int,
                         val last: Boolean, val items: List<CatalogEntry>)
