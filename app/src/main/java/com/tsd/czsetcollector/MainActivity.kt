@@ -97,6 +97,10 @@ class MainActivity:AppCompatActivity() {
     private var restoredCameraState: Bundle? = null
     private var deleteScanDialog: AlertDialog? = null
     private var deleteReader: ((String) -> Unit)? = null
+    private var markingDialog: AlertDialog? = null
+    private var markingReader: ((String) -> Unit)? = null
+    private var markingTransfer = false
+    private val markingFile by lazy { AtomicFile(File(noBackupFilesDir, "marking-draft.json")) }
     private val cameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) openPhoneCamera()
         else toast("Разрешите доступ к камере в настройках Android.")
@@ -292,6 +296,7 @@ class MainActivity:AppCompatActivity() {
     }
     override fun onPause(){
         deleteScanDialog?.dismiss()
+        markingDialog?.dismiss()
         workScreen.clearFlash();mainHandler.removeCallbacks(endDuplicateFlash)
         foreground=false;mainHandler.removeCallbacks(poll);pairMode=false;pauseFlow();clearScanInput()
         scanFeedback?.pause()
@@ -420,6 +425,7 @@ class MainActivity:AppCompatActivity() {
         }}
         b.btnImportProfiles.setOnClickListener{pauseFlow();importProfiles.launch(arrayOf("*/*"))}
         b.btnSharedCatalog.setOnClickListener { showCatalogSearch() }
+        b.btnMarkingDraft.setOnClickListener { attempt { openMarkingDraft() } }
         b.btnSaveProfilesToCloud.setOnClickListener {
             pauseFlow()
             val date = SimpleDateFormat("yyyy-MM-dd_HH-mm-ss", Locale.ROOT).format(Date())
@@ -502,6 +508,7 @@ class MainActivity:AppCompatActivity() {
     }
     private fun scan(raw:String){
         if(halted || maintenance || !foreground || cameraDialog!=null)return
+        markingReader?.let { it(raw); return }
         deleteReader?.let { it(raw); return }
         if(dialogDepth>0)return
         if(editorOpen && work.profile==null && !pairMode){
@@ -569,6 +576,175 @@ class MainActivity:AppCompatActivity() {
 
     private fun canRemoveSets() = !halted && !maintenance && !networkBusy && !editorOpen && !pairMode &&
         dialogDepth == 0 && cameraDialog == null && snapshot.jobs.isNotEmpty()
+
+    private fun saveMarkingDraft(draft: MarkingDraft) {
+        val stream = markingFile.startWrite()
+        try {
+            stream.write(gson.toJson(draft).toByteArray(Charsets.UTF_8))
+            markingFile.finishWrite(stream)
+        } catch (error: Exception) {
+            markingFile.failWrite(stream)
+            throw error
+        }
+        check(markingFile.readFully().toString(Charsets.UTF_8) == gson.toJson(draft)) {
+            "Не удалось подтвердить запись черновика."
+        }
+    }
+
+    private fun clearMarkingDraft() {
+        markingFile.delete()
+        check(!markingFile.baseFile.exists()) { "Не удалось удалить черновик с ТСД." }
+    }
+
+    private fun openMarkingDraft() {
+        if (!foreground || halted || maintenance || dialogDepth > 0 || markingTransfer || editorOpen) return
+        val saved = try {
+            gson.fromJson(markingFile.readFully().toString(Charsets.UTF_8), MarkingDraft::class.java)
+        } catch (error: java.io.FileNotFoundException) {
+            if (markingFile.baseFile.exists()) throw error
+            null
+        }
+        val profile = profiles.getOrNull(selected)
+        val initialBatch = saved?.batch ?: run {
+            require(profile != null && Codes.inn(profile.inn)) { "Выберите профиль с действительным ИНН." }
+            MarkingBatch(profile.inn, profile.environment)
+        }
+        var draft = saved ?: MarkingDraft(initialBatch)
+        var confirmation: AlertDialog? = null
+        val status = TextView(this).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val input = EditText(this).apply {
+            hint = "Считайте Data Matrix сканером ТСД"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            imeOptions = android.view.inputmethod.EditorInfo.IME_ACTION_DONE or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+            showSoftInputOnFocus = false
+        }
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            val padding = (20 * resources.displayMetrics.density).toInt()
+            setPadding(padding, 0, padding, 0)
+            addView(status)
+            addView(input)
+        }
+        lateinit var dialog: AlertDialog
+        fun update(message: String = "") {
+            val batch = draft.batch
+            val contour = if (batch.environment == "production") "Реальный контур" else "Песочница"
+            val pending = if (draft.pendingPcPin != null) "\nЧерновик готов к повторной передаче на тот же ПК." else ""
+            status.text = "ИНН ${batch.inn} · $contour\nСохранено полных кодов: ${batch.codes.size}$pending\n$message"
+            input.isEnabled = !markingTransfer && draft.pendingPcPin == null
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled = batch.codes.isNotEmpty() && !markingTransfer
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).isEnabled = batch.codes.isNotEmpty() && !markingTransfer
+            if (input.isEnabled) input.requestFocus()
+        }
+        markingReader = reader@{ raw ->
+            if (markingTransfer || confirmation?.isShowing == true || raw.isBlank()) return@reader
+            input.text.clear()
+            try {
+                val next = draft.append(raw)
+                if (next == draft) {
+                    update("Код уже сохранён.")
+                } else {
+                    saveMarkingDraft(next)
+                    draft = next
+                    update("Полный код сохранён.")
+                }
+            } catch (error: Exception) {
+                update(if (error is IllegalArgumentException || error is IllegalStateException)
+                    error.message.orEmpty() else "Не удалось записать черновик на ТСД.")
+            }
+        }
+        val readInput = Runnable { markingReader?.invoke(input.text.toString()) }
+        input.setOnEditorActionListener { _, action, event ->
+            val enter = event?.keyCode == android.view.KeyEvent.KEYCODE_ENTER
+            if (action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE ||
+                enter && event?.action == android.view.KeyEvent.ACTION_UP) {
+                mainHandler.removeCallbacks(readInput)
+                readInput.run()
+            }
+            enter || action == android.view.inputmethod.EditorInfo.IME_ACTION_DONE
+        }
+        input.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                mainHandler.removeCallbacks(readInput)
+                if (!s.isNullOrBlank()) mainHandler.postDelayed(readInput, 260)
+            }
+        })
+        dialog = guardDialog(onDismiss = {
+            mainHandler.removeCallbacks(readInput)
+            markingReader = null
+            markingDialog = null
+            confirmation?.dismiss()
+        }).setTitle("Полные коды для отчёта о нанесении")
+            .setMessage("Сканируйте этикетки для ещё не отправленного отчёта о нанесении. Передайте черновик в помощник для выгрузки.")
+            .setView(content)
+            .setNegativeButton("Закрыть", null)
+            .setNeutralButton("Очистить ТСД", null)
+            .setPositiveButton("Передать на ПК", null)
+            .create()
+        markingDialog = dialog
+        dialog.setOnShowListener {
+            dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                confirmation = AlertDialog.Builder(this)
+                    .setTitle("Удалить черновик с ТСД?")
+                    .setMessage("Будут удалены сохранённые здесь полные коды. Если черновик уже принят помощником, его копия останется на ПК.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Удалить") { _, _ ->
+                        attempt {
+                            clearMarkingDraft()
+                            dialog.dismiss()
+                            toast("Черновик удалён с ТСД.")
+                        }
+                    }.show()
+            }
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val config = pc
+                if (config.url.isBlank()) {
+                    update("Сначала подключите ПК через QR помощника.")
+                    return@setOnClickListener
+                }
+                if (draft.pendingPcPin != null && draft.pendingPcPin != config.pin) {
+                    update("Подключите ПК, на который начали передавать черновик.")
+                    return@setOnClickListener
+                }
+                val pending = draft.copy(pendingPcPin = config.pin)
+                try {
+                    PcClient.validate(config)
+                    saveMarkingDraft(pending)
+                } catch (error: Exception) {
+                    update("Не удалось подготовить передачу. Проверьте подключение и хранилище ТСД.")
+                    return@setOnClickListener
+                }
+                draft = pending
+                markingTransfer = true
+                update("Передаю полные коды на ПК…")
+                scope.launch {
+                    var message = ""
+                    try {
+                        val cleared = withContext(Dispatchers.IO) { PcClient(config).uploadMarkingDraft(pending.batch) }
+                        clearMarkingDraft()
+                        dialog.dismiss()
+                        toast(if (cleared) "Этот черновик ранее приняли и очистили на ПК."
+                            else "Помощник принял ${pending.batch.codes.size} кодов. Откройте раздел «Полные коды для отчёта о нанесении» на ПК.")
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        message = "${error.message.orEmpty()} Черновик сохранён на ТСД."
+                        if (!dialog.isShowing && foreground) toast(message)
+                    } finally {
+                        markingTransfer = false
+                        if (dialog.isShowing) update(message)
+                    }
+                }
+            }
+            update()
+        }
+        dialog.show()
+    }
 
     private fun openDeleteScan() {
         if (!foreground || !canRemoveSets()) return

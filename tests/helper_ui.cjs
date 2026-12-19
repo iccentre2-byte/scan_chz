@@ -26,6 +26,8 @@ const context=vm.createContext({document,location:{hash:'',pathname:'/'},session
  if(fetchMode==='network:'+path)throw new TypeError('Failed to fetch');
  if(fetchMode==='action-error:'+path)return{ok:false,status:400,json:async()=>({error:'Сертификат недоступен на ПК'})};
  if(fetchMode==='401')return{ok:false,status:401,json:async()=>({error:'stale admin key'})};
+ if(path==='/api/marking-drafts')return{ok:true,status:200,json:async()=>({drafts:[{id:'test',inn:'7707083893',environment:'production',received:123,count:2}]})};
+ if(path==='/api/marking-drafts/export')return{ok:true,status:200,json:async()=>({codes:['010460701074008521TESTSERIAL001\x1d93A+/=','010460701074008521TESTSERIAL002\x1d91ABCD\x1d92'+'test+/AB'.repeat(5)+'xy==']})};
  return{ok:true,status:200,json:async()=>path==='/api/state'?stateReply():path==='/api/certificates'?{certificates:[]}:{operationId:'test'}};
 }});
 vm.runInContext(fs.readFileSync(require('path').join(__dirname,'../companion_pc/web/app.js'),'utf8'),context);
@@ -85,6 +87,10 @@ const $=id=>document.getElementById(id);
   {code:'pack',matches:[],problemKiz:true},{code:'set',matches:[],problemKiz:false}]}};
  await run('refresh()');$('exportInspectedKiz').onclick();
  assert.strictEqual(await downloads.at(-1).blob.text(),'pack\r\n');
+ await $('refreshMarkingDrafts').onclick();
+ await $('markingDrafts').children[0].children[1].onclick();
+ assert.strictEqual(downloads.at(-1).filename,'polnye-kody-test.txt');
+ assert.deepStrictEqual(Buffer.from(await downloads.at(-1).blob.arrayBuffer()),Buffer.from('010460701074008521TESTSERIAL001\x1d93A+/=\r\n010460701074008521TESTSERIAL002\x1d91ABCD\x1d92'+'test+/AB'.repeat(5)+'xy==\r\n','ascii'));
  state.operations={};await run('refresh()');assert.strictEqual($('exportInspectedKiz').disabled,true);
  fetchMode='401';await $('refreshView').onclick();assert.strictEqual(run('adminExpired'),true);assert.strictEqual(run('working'),false);assert.strictEqual(run('refreshing'),false);assert.strictEqual(removedKey,true);for(const id of ['sign','check','cancelUnsent']){assert.strictEqual($(id).disabled,true);assert($(id).title.includes('Start_PC.cmd'));assert.strictEqual($(id).attributes['aria-busy'],'false');}
  const callsBefore=calls.length;await run('refresh()');assert.strictEqual(calls.length,callsBefore);assert.strictEqual($('adminExpired').hidden,false);

@@ -20,7 +20,7 @@ const visibleJobs=()=>jobs.filter(j=>jobView(j)===view&&(!$('groupFilter').value
 const selectedJobs=()=>jobs.filter(j=>chosen.has(j.id));
 const problemExportJobs=()=>chosen.size?selectedJobs():visibleJobs();
 const text=(tag,value,css)=>{const n=document.createElement(tag);n.textContent=value;if(css)n.className=css;return n;};
-function downloadProblemCodes(codes,filename){
+function downloadCodes(codes,filename){
  const unique=[...new Set(codes)];
  if(!unique.length)return;
  const url=URL.createObjectURL(new Blob([unique.join('\r\n')+'\r\n'],{type:'text/plain;charset=utf-8'}));
@@ -28,6 +28,40 @@ function downloadProblemCodes(codes,filename){
  document.body.append(link);link.click();link.remove();
  setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
+async function refreshMarkingDrafts(){
+ const {drafts}=await api('/api/marking-drafts');
+ $('markingDraftStatus').textContent=drafts.length?`Черновиков на ПК: ${drafts.length}`:'На ПК пока нет черновиков.';
+ $('markingDrafts').replaceChildren(...drafts.map(draft=>{
+  const row=text('div','','actions');
+  const contour=draft.environment==='production'?'Реальный контур':'Песочница';
+  row.append(text('span',`ИНН ${draft.inn} · ${contour} · ${new Date(draft.received*1000).toLocaleString('ru-RU')} · кодов: ${draft.count}`));
+  const download=text('button','Скачать полные коды в TXT');
+  download.onclick=markingAction(async()=>{
+   const {codes}=await api('/api/marking-drafts/export',{id:draft.id});
+   downloadCodes(codes,`polnye-kody-${draft.id}.txt`);
+   $('markingDraftStatus').textContent=`Выгружено кодов: ${codes.length}.`;
+  });
+  const clear=text('button','Очистить черновик');
+  clear.onclick=markingAction(async()=>{
+   if(!confirm(`Удалить ${draft.count} полных кодов из черновика на ПК? Сделайте это после отправки отчёта о нанесении.`))return;
+   await api('/api/marking-drafts/clear',{id:draft.id,confirmed:true});
+   await refreshMarkingDrafts();
+   $('markingDraftStatus').textContent='Черновик очищен. Удалите скачанный TXT после отправки отчёта.';
+  });
+  row.append(download,clear);
+  return row;
+ }));
+}
+function markingAction(action){
+ return async event=>{
+  const button=event?.currentTarget;
+  if(button)button.disabled=true;
+  try{await action();}
+  catch(error){$('markingDraftStatus').textContent=error.message;}
+  finally{if(button)button.disabled=false;}
+ };
+}
+$('refreshMarkingDrafts').onclick=markingAction(refreshMarkingDrafts);
 async function api(path,body){
  if(adminExpired)throw Error('Эта панель относится к прежнему запуску. Откройте новую панель по ссылке из окна Start_PC.cmd.');
  const controller=new AbortController();const timeout=path==='/api/certificates'?190000:body===undefined?15000:20000;
@@ -255,10 +289,10 @@ $('preflight').onclick=run(()=>perform('preflight'));$('sign').onclick=run(()=>p
 $('refreshView').onclick=run(refresh);
 $('backup').onclick=run(async()=>message('Копия сохранена: '+(await api('/api/backup',{})).path));
 $('exportProblemKiz').onclick=()=>{
- if(!$('exportProblemKiz').disabled)downloadProblemCodes(problemExportJobs().flatMap(job=>job.problemCodes||[]),'problemnye-kiz-ochered.txt');
+ if(!$('exportProblemKiz').disabled)downloadCodes(problemExportJobs().flatMap(job=>job.problemCodes||[]),'problemnye-kiz-ochered.txt');
 };
 $('exportInspectedKiz').onclick=()=>{
- if(!$('exportInspectedKiz').disabled)downloadProblemCodes(inspectedProblemCodes,'problemnye-kiz-proverka.txt');
+ if(!$('exportInspectedKiz').disabled)downloadCodes(inspectedProblemCodes,'problemnye-kiz-proverka.txt');
 };
 for(const name of Object.keys(VIEW_LABELS))$('tab-'+name).onclick=()=>{view=name;chosen.clear();draw();message('Раздел изменён; выбор снят. Отметьте наборы в этом разделе.');};
 $('groupFilter').onchange=()=>{chosen.clear();draw();message('Организация или контур изменены; выбор наборов снят.');};
