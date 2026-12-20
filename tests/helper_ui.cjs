@@ -27,6 +27,7 @@ const context=vm.createContext({document,location:{hash:'',pathname:'/'},session
  if(fetchMode==='action-error:'+path)return{ok:false,status:400,json:async()=>({error:'Сертификат недоступен на ПК'})};
  if(fetchMode==='401')return{ok:false,status:401,json:async()=>({error:'stale admin key'})};
  if(path==='/api/marking-drafts')return{ok:true,status:200,json:async()=>({drafts:[{id:'test',inn:'7707083893',environment:'production',received:123,count:2}]})};
+ if(path==='/api/jobs/export-full-problems')return{ok:true,status:200,json:async()=>({codes:['010460701074008521TESTSERIAL001\x1d93A+/='],missing:1})};
  if(path==='/api/marking-drafts/export')return{ok:true,status:200,json:async()=>({codes:['010460701074008521TESTSERIAL001\x1d93A+/=','010460701074008521TESTSERIAL002\x1d91ABCD\x1d92'+'test+/AB'.repeat(5)+'xy==']})};
  return{ok:true,status:200,json:async()=>path==='/api/state'?stateReply():path==='/api/certificates'?{certificates:[]}:{operationId:'test'}};
 }});
@@ -75,7 +76,7 @@ const $=id=>document.getElementById(id);
  fetchMode='hang:/api/certificates';const pendingCerts=$('loadCertificates').onclick();assert.strictEqual(run('certBusy'),true);assert.strictEqual([...timers.values()][0].ms,190000);[...timers.values()][0].callback();await pendingCerts;assert.strictEqual(run('certBusy'),false);assert.strictEqual($('loadCertificates').disabled,false);
  fetchMode='';
  const firstProblem={...make('first','BLOCKED'),problemCodes:['code!+?','code!+?']};
- const secondProblem={...make('second','BLOCKED'),problemCodes:['other%/']};
+ const secondProblem={...make('second','BLOCKED'),problemCodes:['other%/'],fullCodeCount:1};
  state.jobs=[firstProblem,secondProblem,{...make('outside','BLOCKED','2222222222'),problemCodes:['outside']}];
  await run('refresh()');$('tab-problems').onclick();
  $('groupFilter').value=run('groupKey(jobs[0])');$('groupFilter').onchange();
@@ -83,6 +84,10 @@ const $=id=>document.getElementById(id);
  assert.strictEqual(await downloads.at(-1).blob.text(),'code!+?\r\nother%/\r\n');
  const selectedProblem=run("cards.get('second').cb");selectedProblem.checked=true;selectedProblem.onchange();
  $('exportProblemKiz').onclick();assert.strictEqual(await downloads.at(-1).blob.text(),'other%/\r\n');
+ await $('exportFullProblemKiz').onclick();
+ assert.deepStrictEqual(calls.find(c=>c.path==='/api/jobs/export-full-problems').body.ids,['second']);
+ assert.strictEqual(await downloads.at(-1).blob.text(),'010460701074008521TESTSERIAL001\x1d93A+/=\r\n');
+ assert($('message').textContent.includes('Без сохранённого криптохвоста: 1'));
  state.operations={scan:{state:'DONE',action:'code-check',done:2,total:2,results:[
   {code:'pack',matches:[],problemKiz:true},{code:'set',matches:[],problemKiz:false}]}};
  await run('refresh()');$('exportInspectedKiz').onclick();

@@ -532,15 +532,25 @@ class MainActivity:AppCompatActivity() {
         try {
             val profile=checkNotNull(work.profile){"Сначала выберите профиль"}
             val code=Codes.normalize(raw)
+            val full=MarkingCode.captured(raw)
             val now=SystemClock.elapsedRealtime()
-            if(!scanEcho.accept(code,now))return
+            if(!scanEcho.accept(code,now)){
+                val recent=listOfNotNull(snapshot.current,snapshot.jobs.lastOrNull()).firstOrNull {
+                    it.environment==profile.environment && (it.setCode==code || code in it.children)
+                }
+                if(full!=null && recent!=null && !recent.uploaded && recent.transferStarted!=true &&
+                    recent.fullCodes.orEmpty().none { it.startsWith(code) }) {
+                    CollectionScan.accept(snapshot,profile,code,full){persist(it)}?.let { snapshot=it.snapshot }
+                }
+                return
+            }
             if (checkFirstBoxProfile(listOf(code), camera = false)) return
             if (SessionAccounting.awaitingFirstBox(snapshot) &&
                 code.substring(2, 16) != profile.template.setGtin &&
                 code.substring(2, 16) !in profile.template.expected) {
                 throw IllegalArgumentException("GTIN коробки не совпадает с профилем «${profile.title}». Проверьте выбранный профиль.")
             }
-            val result=CollectionScan.accept(snapshot,profile,code){next->persist(next)}
+            val result=CollectionScan.accept(snapshot,profile,code,full){next->persist(next)}
             if(result==null){showScanResult("Код не принят: ошибка сохранения.",true);return}
             snapshot=result.snapshot
             if(result.signal==ScanSignal.COMPLETED)workScreen.savedCompletion(snapshot)
@@ -825,7 +835,7 @@ class MainActivity:AppCompatActivity() {
         cameraDialog = CameraScanDialog(this, plan, null,
             reservedCodes = { emptySet() }, onCheckFirstProfile = { false },
             onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-            onSave = { _, _ -> Result.failure(IllegalStateException("Открыт режим удаления")) },
+            onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыт режим удаления")) },
             onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
             onIdentifyBoxes = { codes ->
                 val found = CollectedSetRemoval.matchingBoxes(snapshot, codes)
@@ -997,9 +1007,9 @@ class MainActivity:AppCompatActivity() {
         ).also { it.show() }
     }
 
-    private fun saveCameraBatch(plan: CameraSession, codes: List<String>): Result<CameraSession?> = runCatching {
+    private fun saveCameraBatch(plan: CameraSession, codes: List<String>, fullCodes: Map<String, String>): Result<CameraSession?> = runCatching {
         check(foreground && plan == cameraSession()) { "Рабочий набор изменился. Откройте камеру заново." }
-        val result = CollectionScan.completeCameraBatch(snapshot, checkNotNull(work.profile), codes)
+        val result = CollectionScan.completeCameraBatch(snapshot, checkNotNull(work.profile), codes, fullCodes)
         check(persist(result.snapshot)) { "Не удалось сохранить набор. Проверьте состояние очереди." }
         snapshot = result.snapshot
         catalogDraft = null
@@ -1112,23 +1122,34 @@ class MainActivity:AppCompatActivity() {
         if(networkBusy||halted||maintenance||dialogDepth>0)return
         if(pc.url.isBlank()){if(notify)connectDialog();return}
         // A manual transfer from this work page sends only its frozen profile's jobs.
-        val toUpload=if(upload)snapshot.jobs.filter{!it.uploaded&&it.status=="LOCAL_READY"&&work.owns(it)}else emptyList()
+        val toUpload=if(upload)snapshot.jobs.filter{
+            work.owns(it) && ((!it.uploaded && it.status=="LOCAL_READY") ||
+                (it.uploaded && !it.fullCodes.isNullOrEmpty() && it.fullCodesOnPc!=true))
+        }.sortedBy { it.uploaded } else emptyList()
         val toRead=statusReads.batch(snapshot.jobs)
         if(toUpload.isEmpty()&&toRead.isEmpty()){if(notify)toast("Нет новых наборов или незавершённых отправок");return}
         networkBusy=true;render()
         scope.launch {
             try {
                 val client=PcClient(pc)
+                var unconfirmedFull = 0
                 for(job in toUpload){
                     if(halted || maintenance)break
-                    val request = if (job.transferStarted == true) job else job.copy(transferStarted = true)
+                    val request = if (job.uploaded || job.transferStarted == true) job else job.copy(transferStarted = true)
                     if (request !== job) {
                         val next = snapshot.copy(jobs = snapshot.jobs.map { if (it.id == job.id) request else it }.toMutableList())
                         if (!persist(next)) break
                         snapshot = next
                     }
-                    val reply=withContext(Dispatchers.IO){client.upload(request)}
+                    val reply=try {
+                        withContext(Dispatchers.IO){client.upload(request,existingOnly=request.uploaded)}
+                    } catch (error: IllegalStateException) {
+                        if (!request.uploaded || (error.cause as? PcHttpException)?.code != 404) throw error
+                        unconfirmedFull++
+                        continue
+                    }
                     if(halted || maintenance || !applyReply(request,reply))break
+                    if (!request.fullCodes.isNullOrEmpty() && reply.fullCodesOnPc != true) unconfirmedFull++
                 }
                 if(halted || maintenance)return@launch
                 val report=statusReads.readBatch(toRead,
@@ -1141,6 +1162,10 @@ class MainActivity:AppCompatActivity() {
                 }
                 if(notify){
                     if(upload)log("Передача готовых наборов в очередь ПК завершена. Для ЧЗ нужна подпись на ПК.")
+                    if(unconfirmedFull>0) {
+                        val info="ПК не подтвердил полные коды для $unconfirmedFull наборов. Они сохранены на ТСД. Обновите помощник и снова нажмите «Передать наборы»."
+                        log(info);toast(info)
+                    }
                     log("Статусы с ПК: проверено ${report.checked}; не удалось проверить ${report.skipped}.")
                     if(report.skipped>0)toast("Не все статусы обновлены: ${report.skipped}. ${report.firstSkipped?.message.orEmpty()}\nДругие наборы проверены; очередь сохранена.")
                 }
@@ -1276,7 +1301,7 @@ class MainActivity:AppCompatActivity() {
                 val plan = CameraSession(Template(), "production", null, null, null, emptyList())
                 cameraDialog = CameraScanDialog(this@MainActivity, plan, null, reservedCodes = { emptySet() },
                     onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-                    onSave = { _, _ -> Result.failure(IllegalStateException("Открыт поиск пачек")) },
+                    onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыт поиск пачек")) },
                     onDismiss = { cameraDialog = null }, onCatalogCodes = { readCatalog(it, replica = snapshot ?: currentCatalogReplica()) },
                     catalogKnownCodes = known).also { it.show() }
             } finally { catalogCameraStarting = false }
@@ -1385,7 +1410,7 @@ class MainActivity:AppCompatActivity() {
         val plan = CameraSession(Template(), "production", null, null, null, emptyList())
         cameraDialog = CameraScanDialog(this, plan, null, reservedCodes = { emptySet() },
             onCheckFirstProfile = { false }, onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-            onSave = { _, _ -> Result.failure(IllegalStateException("Открыто подключение помощника")) },
+            onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыто подключение помощника")) },
             onDismiss = { cameraDialog = null },
             onPairingQr = { code ->
                 runCatching { readPcPairing(code) }.fold(onSuccess = { config ->
@@ -1739,7 +1764,7 @@ class MainActivity:AppCompatActivity() {
         cameraDialog = CameraScanDialog(this, plan, null,
             reservedCodes = { emptySet() }, onCheckFirstProfile = { false },
             onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-            onSave = { _, _ -> Result.failure(IllegalStateException("Открыто считывание GTIN")) },
+            onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыто считывание GTIN")) },
             onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
             onProfileGtin = { gtin ->
                 if (editorOpen && field.isAttachedToWindow) {

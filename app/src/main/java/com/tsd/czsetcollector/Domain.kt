@@ -94,7 +94,8 @@ data class OrganizationProfile(val inn:String="",val pg:String="grocery",val tit
 data class Job(val schemaVersion:Int=1,val id:String=UUID.randomUUID().toString(),val environment:String="production",
     val inn:String="",val pg:String="grocery",val template:Template=Template(),val setCode:String="",
     val children:MutableList<String> = mutableListOf(),var status:String="COLLECTING",var detail:String="",
-    var documentId:String?=null,var uploaded:Boolean=false,val transferStarted:Boolean?=null)
+    var documentId:String?=null,var uploaded:Boolean=false,val transferStarted:Boolean?=null,
+    val fullCodes:List<String>?=null,val fullCodesOnPc:Boolean?=null)
 data class Snapshot(var current:Job?=null,val jobs:MutableList<Job> = mutableListOf(),val sessions:SessionLedger?=null)
 data class PcConfig(val url:String="",val key:String="",val pin:String="")
 object Labels {

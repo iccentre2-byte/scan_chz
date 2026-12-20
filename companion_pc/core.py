@@ -16,11 +16,12 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.10'
+VERSION = '1.3.11'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
 MAX_SELECTION = 500
+FULL_CODE = re.compile(r'01[0-9]{14}21[!-~]{13}\x1d(?:93[!-~]{4}|91[!-~]{4}\x1d92[!-~]{44})')
 STATES = {'WAITING_SIGNATURE','SUBMITTING','SUBMITTED','PROCESSING',
           'VERIFIED','REJECTED','UNKNOWN','BLOCKED','CHECK_REQUIRED','CANCELLED_LOCAL'}
 STATUS_RU = {'WAITING_SIGNATURE':'Ожидает подписи на ПК', 'SUBMITTING':'Отправляется',
@@ -116,6 +117,19 @@ def validate_job(source: Any) -> dict:
                 template=dict(setGtin=gtin,expected=expected),setCode=parent,children=children)
 
 
+def validate_full_codes(raw, members):
+    if not isinstance(raw, list) or not 1 <= len(raw) <= len(members):
+        raise ValidationError('Неверный список полных кодов набора')
+    result = {}
+    for code in raw:
+        if not isinstance(code, str) or not FULL_CODE.fullmatch(code) or code[:31] not in members:
+            raise ValidationError('Полный код не совпадает с составом набора или потерян разделитель GS')
+        if code[:31] in result:
+            raise ValidationError('Повтор полного кода в наборе')
+        result[code[:31]] = code
+    return result
+
+
 def product_bytes(job: dict) -> bytes:
     return batch_product_bytes([job])
 
@@ -167,6 +181,7 @@ class Store:
               job_id TEXT, time REAL, state TEXT, detail TEXT);
             CREATE TABLE IF NOT EXISTS job_problem_codes(job_id TEXT PRIMARY KEY,
               updated REAL NOT NULL, codes TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS job_full_codes(job_id TEXT PRIMARY KEY, codes TEXT NOT NULL);
             ''')
             # A crash during POST is never permission to repeat it.
             c.execute("UPDATE jobs SET state='UNKNOWN',detail='ПК был закрыт во время отправки. Сначала проверка ЧЗ.' WHERE state='SUBMITTING'")
@@ -179,15 +194,18 @@ class Store:
             c.execute('PRAGMA journal_mode=WAL'); c.execute('PRAGMA synchronous=FULL')
             with c:
                 yield c
-    def enqueue(self, source: dict) -> dict:
+    def enqueue(self, source: dict, *, existing_only=False) -> dict:
         j=validate_job(source); payload=dumps(j); digest=hashlib.sha256(payload.encode()).hexdigest()
+        codes=[j['setCode']]+j['children']
+        full=validate_full_codes(source['fullCodes'], set(codes)) if 'fullCodes' in source else {}
+        if existing_only and not full: raise ValidationError('Нужны полные коды набора')
         with self.lock, self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             old=c.execute('SELECT * FROM jobs WHERE id=?',(j['id'],)).fetchone()
             if old:
                 if old['digest']!=digest: raise ValidationError('Тот же id, но другой состав. Изменение отклонено')
-                return self._view(old)
-            codes=[j['setCode']]+j['children']
+                return self._with_full_receipt(c, self._view(old), full)
+            if existing_only: raise KeyError('Набор отсутствует в очереди этого помощника')
             for code in codes:
                 other=c.execute('SELECT job_id FROM reservations WHERE environment=? AND code=?',
                                 (j['environment'],code)).fetchone()
@@ -198,7 +216,22 @@ class Store:
                           [(j['environment'],code,j['id']) for code in codes])
             c.execute('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',
                       (j['id'],time.time(),'WAITING_SIGNATURE','Набор принят на ПК'))
-        return self.get(j['id'])
+            row=c.execute('SELECT * FROM jobs WHERE id=?',(j['id'],)).fetchone()
+            return self._with_full_receipt(c, self._view(row), full)
+
+    @staticmethod
+    def _with_full_receipt(c, job, full):
+        if not full:
+            return job
+        previous=c.execute('SELECT codes FROM job_full_codes WHERE job_id=?',(job['id'],)).fetchone()
+        merged={value[:31]: value for value in json.loads(previous['codes'])} if previous else {}
+        if any(key in merged and merged[key]!=value for key,value in full.items()):
+            raise ValidationError('У набора уже сохранён другой полный код для того же КИ')
+        if not full.keys() <= merged.keys():
+            merged.update(full)
+            c.execute('INSERT OR REPLACE INTO job_full_codes (job_id,codes) VALUES (?,?)',
+                      (job['id'],dumps(list(merged.values()))))
+        return dict(job, fullCodesAccepted=len(full))
     @staticmethod
     def _view(row):
         p=json.loads(row['payload'])
@@ -218,18 +251,51 @@ class Store:
         with self.connect() as c:
             if not include_problem_codes:
                 return [self._view(r) for r in c.execute('SELECT * FROM jobs ORDER BY updated DESC')]
-            rows=c.execute('''SELECT jobs.*, diagnostics.codes AS problem_codes FROM jobs
+            rows=c.execute('''SELECT jobs.*, diagnostics.codes AS problem_codes,
+                COALESCE(json_array_length(retained.codes), 0) AS full_count FROM jobs
                 LEFT JOIN job_problem_codes AS diagnostics ON jobs.id=diagnostics.job_id
-                AND jobs.updated=diagnostics.updated ORDER BY jobs.updated DESC''')
+                AND jobs.updated=diagnostics.updated
+                LEFT JOIN job_full_codes AS retained ON jobs.id=retained.job_id ORDER BY jobs.updated DESC''')
             result=[]
             for row in rows:
                 job=self._view(row)
+                job['fullCodeCount']=row['full_count']
                 if job['status']=='BLOCKED' and not job['documentId']:
                     saved=row['problem_codes']
                     job['problemCodes']=(json.loads(saved) if saved is not None else
                                          problem_codes_from_issues(job['children'], job['detail'].splitlines()))
                 result.append(job)
             return result
+
+    def export_full_codes(self, ids, *, problems_only=False):
+        if not isinstance(ids,list) or not 1<=len(ids)<=10_000 or any(not isinstance(x,str) for x in ids):
+            raise ValidationError('Выберите от 1 до 10 000 наборов')
+        try: ids=list(dict.fromkeys(str(uuid.UUID(x)) for x in ids))
+        except ValueError: raise ValidationError('Неверный номер набора') from None
+        exported={}
+        missing=set()
+        with self.connect() as c:
+            c.execute('BEGIN')
+            for ident in ids:
+                row=c.execute('''SELECT jobs.*, retained.codes AS full_codes, diagnostics.codes AS problem_codes
+                    FROM jobs LEFT JOIN job_full_codes AS retained ON jobs.id=retained.job_id
+                    LEFT JOIN job_problem_codes AS diagnostics ON jobs.id=diagnostics.job_id AND jobs.updated=diagnostics.updated
+                    WHERE jobs.id=?''',(ident,)).fetchone()
+                if row is None: raise ValidationError('Набор исчез из очереди. Обновите список')
+                job=self._view(row)
+                if problems_only:
+                    if job['status']!='BLOCKED' or job['documentId']: continue
+                    stored=row['problem_codes']
+                    wanted=json.loads(stored) if stored is not None else problem_codes_from_issues(job['children'],job['detail'].splitlines())
+                else:
+                    wanted=[job['setCode']]+job['children']
+                full={code[:31]:code for code in json.loads(row['full_codes'] or '[]')}
+                for code in wanted:
+                    if code in full: exported[full[code]]=None
+                    else: missing.add((job['environment'],code))
+        if sum(len(code) + 12 for code in exported)>10*MAX_BYTES:
+            raise ValidationError('Файл слишком большой. Выберите меньше наборов')
+        return {'codes':list(exported),'missing':len(missing)}
     def change(self, ident, state, detail='', document_id=None, allowed=None, *, problem_codes=None):
         if state not in STATES: raise ValidationError('Неверное состояние')
         with self.lock,self.connect() as c:
@@ -262,6 +328,8 @@ class Store:
         return self.get(ident)
     def replace_child(self, ident, expected_hash, old, new):
         """Local correction: retain old UUID as cancelled; create a new job atomically."""
+        scanned=new.strip(' \r\n\t') if isinstance(new,str) else ''
+        if scanned.startswith((']d2',']Q3',']C1',']e0')): scanned=scanned[3:]
         old,new=normalize_code(old),normalize_code(new)
         if old==new: raise ValidationError('Новый код совпадает со старым')
         with self.lock,self.connect() as c:
@@ -281,6 +349,11 @@ class Store:
             c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
             payload=dumps(j); digest=hashlib.sha256(payload.encode()).hexdigest()
             c.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',(j['id'],payload,digest,'WAITING_SIGNATURE','Создано исправленное задание. В ЧЗ не отправлено.',None,now))
+            saved=c.execute('SELECT codes FROM job_full_codes WHERE job_id=?',(ident,)).fetchone()
+            retained=[code for code in json.loads(saved['codes']) if code[:31]!=old] if saved else []
+            if FULL_CODE.fullmatch(scanned): retained.append(scanned)
+            if retained:
+                c.execute('INSERT INTO job_full_codes (job_id,codes) VALUES (?,?)',(j['id'],dumps(retained)))
             c.executemany('INSERT INTO reservations VALUES(?,?,?)',[(j['environment'],code,j['id']) for code in [j['setCode']]+j['children']])
             c.executemany('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',[(ident,now,'CANCELLED_LOCAL',detail),(j['id'],now,'WAITING_SIGNATURE','Замена из '+ident)])
         return self.get(j['id'])

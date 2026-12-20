@@ -2,15 +2,11 @@
 from contextlib import closing
 from hashlib import sha256
 import json
-import re
 import sqlite3
 import time
 from uuid import UUID
 
-from core import HOSTS, ValidationError, dumps, valid_gtin, valid_inn
-
-
-FULL_CODE = re.compile(r'01[0-9]{14}21[!-~]{13}\x1d(?:93[!-~]{4}|91[!-~]{4}\x1d92[!-~]{44})')
+from core import FULL_CODE, HOSTS, ValidationError, dumps, valid_gtin, valid_inn
 
 
 def draft_id(value):

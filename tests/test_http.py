@@ -45,6 +45,32 @@ class HttpTests(unittest.TestCase):
             signer.assert_not_called();api.assert_not_called()
     def test_unauthorized_inbox(self):
         self.assertEqual(self.request(True,'/v1/jobs',job(),False)[0],401);self.assertEqual(self.state.store.all(),[])
+    def test_full_codes_upload_export_and_retry_do_not_change_the_set_document(self):
+        j=job()
+        first=j['children'][0]
+        box_full=j['setCode']+'\x1d93A+/='
+        pack_full=first+'\x1d91ABCD\x1d92'+('test+/AB'*5)+'xy=='
+        source=dict(j,fullCodes=[box_full,pack_full])
+        query={'ids':[j['id']]}
+        self.assertEqual(self.request(True,'/v1/jobs/full-codes',source)[0],404)
+        self.assertEqual(self.state.store.all(),[])
+        self.assertEqual(self.request(True,'/v1/jobs',dict(j,fullCodes=[first]))[0],400)
+        status,reply=self.request(True,'/v1/jobs',source)
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(reply)['fullCodesAccepted'],2)
+        self.assertNotIn('fullCodes',json.loads(reply))
+        row=self.state.store.get(j['id'])
+        self.assertEqual(row['children'],j['children'])
+        self.assertEqual(self.request(True,'/v1/jobs/full-codes',source)[0],200)
+        self.assertEqual(self.state.store.get(j['id'])['payloadHash'],row['payloadHash'])
+        self.state.store.change(j['id'],'BLOCKED',problem_codes=[first,j['children'][1]])
+        self.assertEqual(self.request(False,'/api/jobs/export-full-problems',query,False)[0],401)
+        self.assertEqual(self.request(True,'/api/jobs/export-full-problems',query)[0],404)
+        status,reply=self.request(False,'/api/jobs/export-full-problems',query)
+        self.assertEqual((status,json.loads(reply)),(200,{'codes':[pack_full],'missing':1}))
+        status,reply=self.request(False,'/api/jobs/export-full-codes',query)
+        self.assertEqual((status,json.loads(reply)),(200,{'codes':[box_full,pack_full],'missing':5}))
+        self.assertNotIn('fullCodes',json.loads(self.request(False,'/api/state')[1])['jobs'][0])
     def test_lan_has_no_signing_endpoint(self):
         self.assertEqual(self.request(True,'/api/submit',{'confirmed':True})[0],404)
         self.assertEqual(self.request(True,'/api/certificates',{})[0],404)

@@ -15,6 +15,15 @@ internal object MarkingCode {
         require(Codes.gtin(code.substring(2, 16))) { "Ошибочная контрольная цифра GTIN." }
         return code
     }
+
+    fun captured(raw: String): String? = Codes.withoutPrefix(raw).takeIf {
+        format.matches(it) && Codes.gtin(it.substring(2, 16))
+    }
+}
+
+internal fun Job.withFullCode(full: String?): Job {
+    if (full == null || fullCodes.orEmpty().any { it.regionMatches(0, full, 0, 31) }) return this
+    return copy(fullCodes = fullCodes.orEmpty() + full, fullCodesOnPc = null)
 }
 
 internal data class MarkingBatch(

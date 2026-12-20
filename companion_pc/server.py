@@ -352,6 +352,10 @@ class Handler(BaseHTTPRequestHandler):
             if path=='/v1/ping' and method=='GET': self.response(200,{'version':VERSION,'signing':'PC confirmation required'}); return
             if path=='/v1/jobs' and method=='POST':
                 self.response(200,self.state.store.enqueue(self.read_json())); return
+            if path=='/v1/jobs/full-codes' and method=='POST':
+                try: receipt=self.state.store.enqueue(self.read_json(), existing_only=True)
+                except KeyError: self.response(404,{'error':'Набор отсутствует в очереди этого помощника'}); return
+                self.response(200,receipt); return
             if path=='/v1/marking-drafts' and method=='POST':
                 self.response(200,self.state.marking_drafts.receive(self.read_json())); return
             if path=='/v1/catalog/publish' and method=='POST':
@@ -370,6 +374,9 @@ class Handler(BaseHTTPRequestHandler):
                        'operations':self.state.public_operations(jobs),'selectionLimit':MAX_SELECTION,'dataDir':str(self.state.data_dir)}); return
         if path=='/api/catalog/read' and method=='POST':
             self.response(200,self.state.catalog.read(self.read_json())); return
+        if path in ('/api/jobs/export-full-codes','/api/jobs/export-full-problems') and method=='POST':
+            self.response(200,self.state.store.export_full_codes(self.read_json()['ids'],
+                          problems_only=path.endswith('full-problems'))); return
         if path=='/api/marking-drafts' and method=='GET':
             self.response(200,{'drafts':self.state.marking_drafts.active()}); return
         if path=='/api/marking-drafts/export' and method=='POST':

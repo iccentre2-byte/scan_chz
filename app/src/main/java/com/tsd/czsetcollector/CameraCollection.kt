@@ -15,6 +15,7 @@ internal class CameraCollection(
 ) {
     private val originalPacks = existingPacks.toSet()
     private val packs = linkedSetOf<String>().apply { addAll(originalPacks) }
+    val fullCodes = linkedMapOf<String, String>()
     var box = existingBox
         private set
     var boxConflict = false
@@ -68,6 +69,12 @@ internal class CameraCollection(
             }
         }
         rejectedInFrame = states.count { it == CameraCodeState.REJECTED }
+        for (index in codes.indices) {
+            val code = codes[index] ?: continue
+            if (code !in previousSetCodes && (code == box || code in packs)) {
+                rawCodes[index]?.let(MarkingCode::captured)?.let { fullCodes.putIfAbsent(code, it) }
+            }
+        }
         return CameraObservation(states, count - before)
     }
 
@@ -75,14 +82,15 @@ internal class CameraCollection(
         box = existingBox
         packs.clear()
         packs.addAll(originalPacks)
+        fullCodes.clear()
         boxConflict = false
         rejectedInFrame = 0
     }
 
     fun pendingCodes(): List<String> = listOfNotNull(box.takeIf { existingBox == null }) + (packs - originalPacks)
 
-    fun restore(codes: List<String>, hadBoxConflict: Boolean) {
-        observe(codes)
+    fun restore(codes: List<String>, hadBoxConflict: Boolean, full: List<String> = emptyList()) {
+        observe(codes + full)
         boxConflict = boxConflict || hadBoxConflict
     }
 

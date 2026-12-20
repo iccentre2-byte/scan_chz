@@ -14,8 +14,10 @@ class QueueStore(dir:File) {
         return QueueBackup.parsePayload(raw)
     }
     fun save(snapshot:Snapshot) {
+        val encoded=gson.toJson(snapshot).toByteArray(Charsets.UTF_8)
+        require(encoded.size <= BackupJson.MAX_BYTES) { "Очередь достигла предельного размера. Последняя запись не сохранена." }
         val stream=file.startWrite()
-        try {stream.write(gson.toJson(snapshot).toByteArray(Charsets.UTF_8));file.finishWrite(stream)}
+        try {stream.write(encoded);file.finishWrite(stream)}
         catch(e:Exception){file.failWrite(stream);throw e}
     }
     fun importEmpty(raw:String):Snapshot {

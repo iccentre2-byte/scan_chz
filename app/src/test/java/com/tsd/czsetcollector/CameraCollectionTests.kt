@@ -11,6 +11,25 @@ class CameraCollectionTests {
     private val extra = code(packGtin, 3)
     private fun code(gtin: String, serial: Int) = "01${gtin}21${serial.toString().padStart(13, '0')}"
 
+    @Test fun fullPhotoReadsAreKeptForAcceptedMembersOnly() {
+        val template=Template(boxGtin,mapOf(packGtin to 1))
+        val series=PhotoSeriesCodes()
+        val fullBox=box+"\u001d93A+/="
+        val fullPack=pack+"\u001d93B+/="
+        series.record(listOf(fullPack))
+        val last=listOf(fullBox,pack,extra+"\u001d93C+/=")
+        val scan=CameraCollection(template,null,emptyList())
+        scan.observe(last+series.record(last))
+        assertEquals(listOf(box,pack),scan.completeCodes())
+        assertEquals(mapOf(box to fullBox,pack to fullPack),scan.fullCodes)
+        val restored=CameraCollection(template,null,emptyList())
+        restored.restore(scan.pendingCodes(),false,scan.fullCodes.values.toList())
+        val profile=OrganizationProfile("7707083893",template=template)
+        val started=SessionAccounting.begin(Snapshot(),profile,1700000000000L)
+        val result=CollectionScan.completeCameraBatch(started,profile,restored.completeCodes()!!,restored.fullCodes)
+        assertEquals(listOf(fullBox,fullPack),result.snapshot.jobs.single().fullCodes)
+    }
+
     @Test fun oneFrameAcceptsBoxAndPacksAndMarksOnlySurplusPacksRed() {
         val collection = CameraCollection(Template(boxGtin, mapOf(packGtin to 1)), null, emptyList())
         val observed = collection.observe(listOf(pack + "\u001d93abc", box, extra, null))

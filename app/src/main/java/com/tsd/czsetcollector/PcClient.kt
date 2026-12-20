@@ -147,9 +147,18 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         }
     }
 
-    fun upload(job: Job): Job {
-        val payload = gson.toJsonTree(job).asJsonObject.apply { remove("transferStarted") }
-        val raw = try { transport.post("/v1/jobs", gson.toJson(payload)) }
+    fun upload(job: Job, existingOnly: Boolean = false): Job {
+        val payload = gson.toJsonTree(job).asJsonObject.apply {
+            remove("transferStarted")
+            remove("fullCodesOnPc")
+        }
+        val path = if (existingOnly) "/v1/jobs/full-codes" else "/v1/jobs"
+        val raw = try { transport.post(path, gson.toJson(payload)) }
+        catch (error: PcHttpException) {
+            if (existingOnly && error.code == 404) throw IllegalStateException(
+                "Полные коды остаются на ТСД. Нужен обновлённый помощник с этим набором в очереди.", error)
+            throw diagnostic(error)
+        }
         catch (error: IOException) {
             if (!PcHttpTransport.recoverable(error)) throw diagnostic(error)
             // A lost POST response may follow a durable enqueue. Never resend; look up this UUID.
@@ -159,7 +168,7 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
                     "${diagnostic(lookup).message} Очередь сохранена на ТСД.", lookup)
             }
         } catch (error: Exception) { throw diagnostic(error) }
-        return matching(job, parseReply(raw, job.id))
+        return matching(job, parseReply(raw, job.id, job.fullCodes?.size))
     }
 
     private fun matching(original: Job, reply: Job): Job {
@@ -170,11 +179,11 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return reply
     }
 
-    private fun parseReply(raw: String, id: String): Job {
+    private fun parseReply(raw: String, id: String, expectedFullCount: Int? = null): Job {
         try {
             val root = BackupJson.objectValue(BackupJson.parse(raw))
             BackupJson.keys(root, setOf("schemaVersion", "id", "environment", "inn", "pg", "template", "setCode", "children", "status", "detail", "documentId"),
-                setOf("payloadHash", "updated", "uploaded"))
+                setOf("payloadHash", "updated", "uploaded", "fullCodesAccepted"))
             require(BackupJson.string(root, "id", 36) == id) { "Ответ для другого задания" }
             require(BackupJson.string(root, "status", 64) in pcStates) { "Неизвестный статус ПК" }
             root["payloadHash"]?.let { require(BackupJson.string(root, "payloadHash", 64).matches(Regex("[a-fA-F0-9]{64}"))) }
@@ -182,9 +191,13 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
             root["uploaded"]?.let { BackupJson.boolean(it) }
             root["documentId"].takeUnless { it.isJsonNull }?.let { require(BackupJson.string(root, "documentId", 512).isNotBlank()) }
             if (BackupJson.string(root, "status") in setOf("SUBMITTED", "PROCESSING")) require(!root["documentId"].isJsonNull) { "Нет номера документа ЧЗ" }
+            val received = root.remove("fullCodesAccepted")?.let {
+                require(expectedFullCount != null && BackupJson.integer(it) == expectedFullCount)
+                true
+            }
             root.remove("payloadHash"); root.remove("updated"); root.addProperty("uploaded", true)
             val snapshot = JsonObject().apply { add("jobs", JsonArray().apply { add(root) }) }
-            return QueueBackup.parsePayload(gson.toJson(snapshot)).jobs.single()
+            return QueueBackup.parsePayload(gson.toJson(snapshot)).jobs.single().copy(fullCodesOnPc = received)
         } catch (error: Exception) { throw malformed(error) }
     }
 

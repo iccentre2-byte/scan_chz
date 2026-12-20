@@ -65,10 +65,13 @@ internal object PcReplyCommit {
         val actual=snapshot.jobs[at]
         require(samePayload(actual,requested) && samePayload(actual,reply)){"ПК вернул другой состав. Ответ не принят"}
         require(reply.status in states){"Неизвестный статус ПК"}
-        val changed=!actual.uploaded || actual.status!=reply.status || actual.detail!=reply.detail || actual.documentId!=reply.documentId
+        val received = if (reply.fullCodesOnPc == true && !actual.fullCodes.isNullOrEmpty() &&
+            actual.fullCodes == requested.fullCodes) true else actual.fullCodesOnPc
+        val changed=!actual.uploaded || actual.status!=reply.status || actual.detail!=reply.detail ||
+            actual.documentId!=reply.documentId || actual.fullCodesOnPc!=received
         if(!changed)return snapshot
         val replacement=actual.copy(children=actual.children.toMutableList(),status=reply.status,detail=reply.detail,
-            documentId=reply.documentId,uploaded=true)
+            documentId=reply.documentId,uploaded=true,fullCodesOnPc=received)
         val next=snapshot.copy(jobs=snapshot.jobs.toMutableList().apply{this[at]=replacement})
         return if(save(next))next else null
     }
