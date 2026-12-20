@@ -56,7 +56,7 @@ internal class CameraScanDialog(
     private val onOpened: () -> Unit,
     private val onPacksAccepted: (Int) -> Unit,
     private val onTestAssembled: () -> Unit,
-    private val onSave: (CameraSession, List<String>) -> Result<CameraSession?>,
+    private val onSave: (CameraSession, List<String>, Map<String, String>) -> Result<CameraSession?>,
     private val onDismiss: () -> Unit,
     private val onIdentifyBoxes: ((List<String>) -> Unit)? = null,
     private val onProfileGtin: ((String) -> Unit)? = null,
@@ -146,7 +146,8 @@ internal class CameraScanDialog(
             savedState.getString("current") == session.currentId) {
             previousCodes = savedState.getStringArrayList("previous").orEmpty().toSet()
             collection = newCollection()
-            collection.restore(savedState.getStringArrayList("codes").orEmpty(), savedState.getBoolean("boxConflict"))
+            collection.restore(savedState.getStringArrayList("codes").orEmpty(), savedState.getBoolean("boxConflict"),
+                savedState.getStringArrayList("fullCodes").orEmpty())
             setSaved = previousCodes.isNotEmpty()
         }
         binding.preview.implementationMode = PreviewView.ImplementationMode.COMPATIBLE
@@ -231,6 +232,7 @@ internal class CameraScanDialog(
         putBoolean("photoMode", photoMode)
         putStringArrayList("previous", ArrayList(previousCodes))
         putStringArrayList("codes", ArrayList(collection.pendingCodes()))
+        if (live) putStringArrayList("fullCodes", ArrayList(collection.fullCodes.values))
         putBoolean("boxConflict", collection.boxConflict)
     }
 
@@ -716,7 +718,7 @@ internal class CameraScanDialog(
             render()
             return
         }
-        onSave(session, codes).fold(onSuccess = { next ->
+        onSave(session, codes, collection.fullCodes).fold(onSuccess = { next ->
             val finishedCodes = listOfNotNull(collection.box) + session.packs + codes
             if (next == null) {
                 cameraFailed("Набор сохранён. Для следующего начните новую рабочую сессию.")

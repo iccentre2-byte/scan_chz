@@ -6,6 +6,7 @@ history.replaceState(null,'',location.pathname);
 let jobs=[],certs=[],chosen=new Set(),busy=false,pairUrl=null,working=false,view='waiting',refreshing=false,selectionLimit=50;
 let syncGroups=[],syncSupported=false,adminExpired=false,certBusy=false,busyAction=null,activeAction=null;
 let inspectedProblemCodes=[];
+let exportingFullCodes=false;
 let messageSource='action';
 const SIGNABLE=new Set(['WAITING_SIGNATURE','BLOCKED']);
 const CHECKABLE=new Set(['WAITING_SIGNATURE','BLOCKED','SUBMITTED','PROCESSING','CHECK_REQUIRED','UNKNOWN']);
@@ -138,6 +139,12 @@ function updateActions(){
  exportButton.hidden=view!=='problems';
  exportButton.disabled=adminExpired||view!=='problems'||!problemExportJobs().some(job=>job.problemCodes?.length);
  exportButton.title=chosen.size?'Из выбранных наборов':'Из всех наборов в списке';
+ const exportJobs=problemExportJobs();
+ const fullProblemButton=$('exportFullProblemKiz');
+ fullProblemButton.hidden=view!=='problems';
+ fullProblemButton.disabled=adminExpired||exportingFullCodes||view!=='problems'||!exportJobs.some(job=>job.problemCodes?.length);
+ $('exportFullSetCodes').disabled=adminExpired||exportingFullCodes||!exportJobs.some(job=>job.fullCodeCount);
+ $('exportFullSetCodes').title=fullProblemButton.title=exportButton.title;
  $('exportInspectedKiz').disabled=adminExpired||!inspectedProblemCodes.length;
  $('selectionSummary').textContent=selected.length?`Выбрано: ${selected.length}${canSign?' · 1 документ ЧЗ':''}`:'Наборы не выбраны';
  $('selectionDocument').hidden=!canSign;
@@ -207,6 +214,7 @@ function updateCard(j){
  c.cb.hidden=!selectable(j);c.cb.setAttribute('aria-label','Выбрать набор '+j.setCode);
  c.title.textContent=j.setCode;
  c.meta.textContent=`${j.environment==='production'?'PRODUCTION — РЕАЛЬНЫЙ ЧЗ':'SANDBOX — ТЕСТОВЫЙ КОНТУР'} · ИНН ${j.inn} · ${j.children.length} пачек · ${j.pg||'grocery'}`;
+ if(Number.isInteger(j.fullCodeCount))c.meta.textContent+=` · полные коды ${j.fullCodeCount}/${j.children.length+1}`;
  c.status.textContent=j.statusRu;c.status.className='status'+(j.status==='VERIFIED'?' success':['UNKNOWN','REJECTED','BLOCKED'].includes(j.status)?' error':'');
  c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId;
  const count=j.documentId?jobs.filter(x=>x.documentId===j.documentId&&groupKey(x)===groupKey(j)).length:0;
@@ -291,6 +299,20 @@ $('backup').onclick=run(async()=>message('Копия сохранена: '+(awai
 $('exportProblemKiz').onclick=()=>{
  if(!$('exportProblemKiz').disabled)downloadCodes(problemExportJobs().flatMap(job=>job.problemCodes||[]),'problemnye-kiz-ochered.txt');
 };
+async function exportFullSetCodes(problemsOnly){
+ const button=$(problemsOnly?'exportFullProblemKiz':'exportFullSetCodes');
+ if(button.disabled)return;
+ const ids=problemExportJobs().map(job=>job.id);
+ exportingFullCodes=true;updateActions();
+ try{
+  const path=problemsOnly?'export-full-problems':'export-full-codes';
+  const {codes,missing}=await api('/api/jobs/'+path,{ids});
+  downloadCodes(codes,problemsOnly?'problemnye-polnye-kiz.txt':'polnye-kody-naborov.txt');
+  message(`Выгружено полных кодов: ${codes.length}.${missing?` Без сохранённого криптохвоста: ${missing}. Для них нужна этикетка или исходный файл.`:''}`,!codes.length);
+ }finally{exportingFullCodes=false;updateActions();}
+}
+$('exportFullSetCodes').onclick=run(()=>exportFullSetCodes(false));
+$('exportFullProblemKiz').onclick=run(()=>exportFullSetCodes(true));
 $('exportInspectedKiz').onclick=()=>{
  if(!$('exportInspectedKiz').disabled)downloadCodes(inspectedProblemCodes,'problemnye-kiz-proverka.txt');
 };

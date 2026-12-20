@@ -26,7 +26,7 @@ object QueueBackup {
         for (element in all) {
             val j = BackupJson.objectValue(element)
             BackupJson.keys(j, setOf("schemaVersion", "id", "environment", "inn", "pg", "template", "setCode", "children", "status", "detail", "uploaded"),
-                setOf("documentId", "transferStarted"))
+                setOf("documentId", "transferStarted", "fullCodes", "fullCodesOnPc"))
             require(BackupJson.integer(j["schemaVersion"]) == 1) { "Неизвестная версия задания" }
             java.util.UUID.fromString(BackupJson.string(j, "id", 36))
             listOf("environment", "inn", "pg", "setCode", "status").forEach { BackupJson.string(j, it) }
@@ -34,6 +34,13 @@ object QueueBackup {
             j["documentId"]?.takeUnless { it.isJsonNull }?.let { BackupJson.string(j, "documentId", 512) }
             BackupJson.boolean(j["uploaded"])
             j["transferStarted"]?.let { BackupJson.boolean(it) }
+            j["fullCodesOnPc"]?.let { BackupJson.boolean(it) }
+            j["fullCodes"]?.let {
+                require(it.isJsonArray && it.asJsonArray.size() in 1..1001 &&
+                    it.asJsonArray.all { entry -> entry.isJsonPrimitive && entry.asJsonPrimitive.isString }) {
+                    "Повреждены полные коды набора"
+                }
+            }
             require(BackupJson.string(j, "status") in states) { "Неизвестный статус задания" }
             val t = BackupJson.objectValue(j["template"])
             BackupJson.keys(t, setOf("setGtin", "expected")); BackupJson.string(t, "setGtin", 64)
@@ -56,6 +63,12 @@ object QueueBackup {
             val actual = j.children.groupingBy { it.substring(2, 16) }.eachCount()
             require(actual.all { (gtin, n) -> n <= (expected[gtin] ?: 0) }) { "Превышен состав набора" }
             require(j === snapshot.current || actual == expected) { "В очереди есть недоукомплектованный набор" }
+            j.fullCodes?.let { full ->
+                val members = (j.children + j.setCode).toSet()
+                require(full.all { it.take(31) in members && MarkingCode.captured(it) == it } &&
+                    full.distinctBy { it.take(31) }.size == full.size) { "Полные коды не совпадают с составом набора" }
+            }
+            require(j.fullCodesOnPc != true || (j.uploaded && !j.fullCodes.isNullOrEmpty())) { "Неверная отметка передачи полных кодов" }
         }
         return snapshot.copy(sessions=SessionAccounting.decode(sessionJson,snapshot))
     }

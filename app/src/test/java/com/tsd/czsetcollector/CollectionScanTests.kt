@@ -15,6 +15,26 @@ class CollectionScanTests {
     private fun started(before:Snapshot=Snapshot())=SessionAccounting.begin(before,profile,1700000000000)
     private fun current(children:MutableList<String> = mutableListOf())=Job(inn=profile.inn,template=template,setCode=set,children=children)
 
+    @Test fun originalsFollowAcceptedCodesAndSurviveQueueAndPcStatusUpdates() {
+        val fullBox=set+"\u001d93A+/="
+        val fullUnit=unit+"\u001d91ABCD\u001d92"+"test+/AB".repeat(5)+"xy=="
+        val opened=CollectionScan.accept(started(),profile,set,fullBox){true}!!.snapshot
+        val pack=CollectionScan.accept(opened,profile,unit,fullUnit){true}!!.snapshot
+        val done=CollectionScan.accept(pack,profile,unit2){true}!!.snapshot
+        val restored=QueueBackup.decode(QueueBackup.encode(done))
+        val local=restored.jobs.single()
+        assertEquals(listOf(fullBox,fullUnit),local.fullCodes)
+        assertEquals(listOf(unit,unit2),local.children)
+        val delayed=(unit2+"\u001d93B+/=")
+        val enriched=CollectionScan.accept(restored,profile,unit2,delayed){true}!!.snapshot
+        val request=enriched.jobs.single()
+        assertEquals(listOf(fullBox,fullUnit,delayed),request.fullCodes)
+        val reply=request.copy(status="WAITING_SIGNATURE",uploaded=true,fullCodes=null,fullCodesOnPc=true)
+        val accepted=PcReplyCommit.apply(enriched,request,reply){true}!!.jobs.single()
+        assertEquals(request.fullCodes,accepted.fullCodes)
+        assertEquals(true,accepted.fullCodesOnPc)
+    }
+
     @Test fun openingIsReportedOnlyAfterSuccessfulSaveAndInputRemainsUntouched() {
         val before=started();var writes=0
         val result=CollectionScan.accept(before,profile,set){next->

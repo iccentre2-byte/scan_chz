@@ -22,12 +22,13 @@ class ScanEchoGuard {
 
 /** No input mutation. A state-changing result is returned only after its complete snapshot has been saved. */
 object CollectionScan {
-    fun accept(before:Snapshot,profile:OrganizationProfile,code:String,save:(Snapshot)->Boolean):CollectionResult? {
+    fun accept(before:Snapshot,profile:OrganizationProfile,code:String,full:String?=null,save:(Snapshot)->Boolean):CollectionResult? {
         require(Codes.normalize(code)==code){"Некорректный код маркировки"}
+        require(full == null || MarkingCode.captured(full) == full && full.startsWith(code))
         val used=before.jobs.firstOrNull {
             it.reservesCodes(profile.environment) && (it.setCode==code || code in it.children)
         }
-        return accept(before, profile, code, used, save)
+        return accept(before, profile, code, full, used, save)
     }
 
     fun reservedCodes(before: Snapshot, environment: String): Set<String> = buildSet {
@@ -40,7 +41,8 @@ object CollectionScan {
 
     private fun Job.reservesCodes(environment: String) = status != "CANCELLED_LOCAL" && this.environment == environment
 
-    fun completeCameraBatch(before: Snapshot, profile: OrganizationProfile, codes: List<String>): CollectionResult {
+    fun completeCameraBatch(before: Snapshot, profile: OrganizationProfile, codes: List<String>,
+        fullCodes: Map<String, String> = emptyMap()): CollectionResult {
         val current = before.current
         val remaining = profile.template.expected.values.sum() - (current?.children?.size ?: 0)
         val expected = remaining + if (current == null) 1 else 0
@@ -56,11 +58,14 @@ object CollectionScan {
                 if (child in requested) used.putIfAbsent(child, job)
             }
         }
-        var staged = before
+        val enriched = current?.let { job ->
+            (listOf(job.setCode) + job.children).fold(job) { item, code -> item.withFullCode(fullCodes[code]) }
+        }
+        var staged = before.copy(current = enriched)
         var result: CollectionResult? = null
         for (code in codes) {
             require(Codes.normalize(code) == code) { "Некорректный код маркировки" }
-            val step = checkNotNull(accept(staged, profile, code, used[code]) { true })
+            val step = checkNotNull(accept(staged, profile, code, fullCodes[code], used[code]) { true })
             require(step.signal != ScanSignal.DUPLICATE) { step.message }
             staged = step.snapshot
             result = step
@@ -75,6 +80,7 @@ object CollectionScan {
         before: Snapshot,
         profile: OrganizationProfile,
         code: String,
+        full: String?,
         used: Job?,
         save: (Snapshot) -> Boolean,
     ): CollectionResult? {
@@ -87,7 +93,14 @@ object CollectionScan {
             current!=null && code in current.children -> "Дубль: эта пачка уже в текущем наборе. Повторно не добавлена."
             else -> null
         }
-        if(duplicate!=null)return CollectionResult(before,ScanSignal.DUPLICATE,duplicate)
+        if (duplicate != null) {
+            val target = used ?: current
+            val enriched = target?.takeIf { !it.uploaded && it.transferStarted != true }?.withFullCode(full)
+            if (enriched == null || enriched === target) return CollectionResult(before, ScanSignal.DUPLICATE, duplicate)
+            val next = if (used == null) before.copy(current = enriched)
+                else before.copy(jobs = before.jobs.map { if (it.id == enriched.id) enriched else it }.toMutableList())
+            return if (save(next)) CollectionResult(next, ScanSignal.DUPLICATE, duplicate) else null
+        }
         require(SessionAccounting.ready(before)){"Сначала нажмите «Начать новую сессию»"}
         val next:Snapshot
         val signal:ScanSignal?
@@ -95,14 +108,14 @@ object CollectionScan {
         if(current==null) {
             require(code.substring(2,16)==profile.template.setGtin){"Сначала сканируйте код НАБОРА с GTIN ${profile.template.setGtin}"}
             next=SessionAccounting.attachCurrent(before.copy(current=Job(environment=profile.environment,inn=profile.inn,pg=profile.pg,
-                template=profile.template,setCode=code),jobs=before.jobs.toMutableList()))
+                template=profile.template,setCode=code).withFullCode(full),jobs=before.jobs.toMutableList()))
             signal=ScanSignal.OPENED
             message="Набор открыт. Сканируйте пачки."
         } else {
             val gtin=code.substring(2,16);val expected=current.template.expected[gtin]?:0
             require(expected>0){"Этого GTIN нет в составе шаблона: $gtin"}
             require(current.children.count{it.substring(2,16)==gtin}<expected){"По GTIN $gtin уже набрано нужное количество"}
-            val changed=current.copy(children=(current.children+code).toMutableList(), transferStarted=false)
+            val changed=current.copy(children=(current.children+code).toMutableList(), transferStarted=false).withFullCode(full)
             if(changed.children.size==changed.template.expected.values.sum()) {
                 changed.status="LOCAL_READY"
                 next=before.copy(current=null,jobs=(before.jobs+changed).toMutableList())
