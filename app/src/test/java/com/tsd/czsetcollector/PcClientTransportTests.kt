@@ -104,10 +104,27 @@ class PcClientTransportTests {
         server.enqueue(MockResponse().setBody(reply(job)).setSocketPolicy(SocketPolicy.DISCONNECT_DURING_RESPONSE_BODY))
         server.enqueue(MockResponse().setResponseCode(404).setBody("{\"error\":\"not found\"}"))
         val error = failure { client().upload(job) }
+        assertTrue(error is PcUnconfirmedTransferException)
         assertTrue(error.message.orEmpty().contains("Повторная передача не выполнялась"))
+        assertTrue(error.message.orEmpty().contains("Проверка приёма"))
         assertFalse(job.uploaded); assertEquals("LOCAL_READY", job.status)
         assertEquals(2, server.requestCount)
         assertEquals("POST", server.takeRequest().method); assertEquals("GET", server.takeRequest().method)
+    }
+
+    @Test fun aFullCodeIsSentWithItsSeparatorsAndTheHelpersReceiptIsAccepted() {
+        val box = job()
+        val full = box.setCode + "\u001d93A+/="
+        val ready = box.copy(fullCodes = listOf(full))
+        val body = gson.fromJson(reply(box), JsonObject::class.java).apply { addProperty("fullCodesAccepted", 1) }
+        server.enqueue(MockResponse().setBody(body.toString()))
+        val response = client().upload(ready)
+        assertEquals(true, response.fullCodesOnPc)
+        val post = server.takeRequest(1, TimeUnit.SECONDS)!!
+        assertEquals("/v1/jobs", post.path)
+        val sent = gson.fromJson(post.body.readUtf8(), JsonObject::class.java)
+        assertEquals(full, sent["fullCodes"].asJsonArray.single().asString)
+        assertEquals(box.setCode, sent["setCode"].asString)
     }
 
     @Test fun aSecondInterruptedGetStopsWithClearDiagnostic() {
