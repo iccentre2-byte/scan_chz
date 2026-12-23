@@ -48,6 +48,8 @@ class MainActivity:AppCompatActivity() {
     private var selected=0
     private var halted=false
     private var networkBusy=false
+    private var readingPcStatuses = false
+    private var pendingPcTransfer: Pair<OrganizationProfile, PcConfig>? = null
     private var catalogBusy = false
     private var catalogDraft: CatalogEntry? = null
     private var catalogSent: Pair<PcConfig, List<CatalogEntry>>? = null
@@ -73,6 +75,8 @@ class MainActivity:AppCompatActivity() {
     private var maintenance=false
     private var pairMode=false
     private var pc=PcConfig()
+    private var checkingPcConnection = false
+    private var pcConnectionFeedback: String? = null
     private var foreground=false
     private val work=WorkSession()
     private var dialogDepth=0
@@ -1118,22 +1122,55 @@ class MainActivity:AppCompatActivity() {
         mode.onItemSelectedListener=onSelection;history.onItemSelectedListener=onSelection;update()
         guardDialog().setTitle("Наборы и история сессий").setView(layout).setPositiveButton("Закрыть",null).show()
     }
-    private fun sync(upload:Boolean,notify:Boolean){
-        if(networkBusy||halted||maintenance||dialogDepth>0)return
-        if(pc.url.isBlank()){if(notify)connectDialog();return}
-        // A manual transfer from this work page sends only its frozen profile's jobs.
+    private fun transferStatus(message: String) {
+        b.tvTransferStatus.text = message
+        b.tvTransferStatus.visibility = View.VISIBLE
+        log(message)
+    }
+
+    private fun sync(upload:Boolean,notify:Boolean, profile:OrganizationProfile? = if(upload)work.profile else null) {
+        if(halted||maintenance||dialogDepth>0)return
+        val config = pc
+        if(config.url.isBlank()){if(notify)connectDialog();return}
+        if (upload && profile == null) return
+        if (networkBusy) {
+            if (upload && readingPcStatuses && pendingPcTransfer == null) {
+                pendingPcTransfer = checkNotNull(profile) to config
+                transferStatus("Запрос принят. Передача начнётся после текущего запроса статуса.")
+                render()
+            }
+            return
+        }
         val toUpload=if(upload)snapshot.jobs.filter{
-            work.owns(it) && ((!it.uploaded && it.status=="LOCAL_READY") ||
+            WorkSession.matches(checkNotNull(profile),it) && ((!it.uploaded && it.status=="LOCAL_READY") ||
                 (it.uploaded && !it.fullCodes.isNullOrEmpty() && it.fullCodesOnPc!=true))
         }.sortedBy { it.uploaded } else emptyList()
-        val toRead=statusReads.batch(snapshot.jobs)
-        if(toUpload.isEmpty()&&toRead.isEmpty()){if(notify)toast("Нет новых наборов или незавершённых отправок");return}
+        val toRead=if(upload) emptyList() else statusReads.batch(snapshot.jobs)
+        if(toUpload.isEmpty()&&toRead.isEmpty()){
+            if (upload) {
+                val waitingElsewhere=snapshot.jobs.count { !it.uploaded && it.status=="LOCAL_READY" }
+                val message=if(waitingElsewhere>0) "У «${profile?.title}» нет наборов для отправки. В других профилях готовы: $waitingElsewhere."
+                else "У «${profile?.title}» нет готовых наборов для передачи."
+                transferStatus(message)
+            } else if(notify)toast("Нет новых наборов или незавершённых отправок")
+            return
+        }
+        readingPcStatuses = !upload
+        if (upload) transferStatus("Передаю наборы «${profile?.title}» на ${config.url}: 0/${toUpload.size}.")
         networkBusy=true;render()
         scope.launch {
+            var accepted = 0
+            var newAccepted = 0
+            var unconfirmedFull = 0
+            var failed = 0
+            var firstProblem: String? = null
+            fun transferSummary() =
+                "ПК подтвердил $accepted из ${toUpload.size} наборов · новых $newAccepted" +
+                    (if (failed>0) " · отклонено $failed" else "") +
+                    (if (unconfirmedFull>0) " · полные коды не подтверждены для $unconfirmedFull" else "") + "."
             try {
-                val client=PcClient(pc)
-                var unconfirmedFull = 0
-                for(job in toUpload){
+                val client=PcClient(config)
+                for((index,job) in toUpload.withIndex()){
                     if(halted || maintenance)break
                     val request = if (job.uploaded || job.transferStarted == true) job else job.copy(transferStarted = true)
                     if (request !== job) {
@@ -1141,37 +1178,58 @@ class MainActivity:AppCompatActivity() {
                         if (!persist(next)) break
                         snapshot = next
                     }
-                    val reply=try {
+                    b.tvTransferStatus.text = "Передаю набор ${index+1}/${toUpload.size} на ${config.url}."
+                    val reply = try {
                         withContext(Dispatchers.IO){client.upload(request,existingOnly=request.uploaded)}
                     } catch (error: IllegalStateException) {
-                        if (!request.uploaded || (error.cause as? PcHttpException)?.code != 404) throw error
-                        unconfirmedFull++
+                        val http = generateSequence<Throwable>(error) { it.cause }.take(6)
+                            .filterIsInstance<PcHttpException>().firstOrNull()
+                        if (error is PcUnconfirmedTransferException || http?.code !in setOf(400,404,409,410,422)) throw error
+                        failed++
+                        if (firstProblem == null) firstProblem = error.message
                         continue
                     }
                     if(halted || maintenance || !applyReply(request,reply))break
+                    accepted++
+                    if (!request.uploaded) newAccepted++
                     if (!request.fullCodes.isNullOrEmpty() && reply.fullCodesOnPc != true) unconfirmedFull++
+                }
+                if (upload) {
+                    val detail = firstProblem?.let { " Первый отказ. $it" }.orEmpty()
+                    val remaining = if (halted || maintenance) " Передача остановлена." else ""
+                    val saved = if (accepted < toUpload.size || unconfirmedFull > 0) " Данные остались на ТСД." else ""
+                    transferStatus(transferSummary() + detail + remaining + saved)
+                    return@launch
                 }
                 if(halted || maintenance)return@launch
                 val report=statusReads.readBatch(toRead,
                     read={job->withContext(Dispatchers.IO){client.status(job.id)}},
-                    apply={job,reply->applyReply(job,reply)},shouldStop={halted||maintenance})
+                    apply={job,reply->applyReply(job,reply)},shouldStop={halted||maintenance||pendingPcTransfer!=null})
                 if(report.stopped)return@launch
                 if(report.blockingFailure!=null){
                     if(notify && report.checked>0)log("Перед остановкой проверено статусов: ${report.checked}. Сохранённые результаты остаются в очереди.")
                     throw report.blockingFailure
                 }
                 if(notify){
-                    if(upload)log("Передача готовых наборов в очередь ПК завершена. Для ЧЗ нужна подпись на ПК.")
-                    if(unconfirmedFull>0) {
-                        val info="ПК не подтвердил полные коды для $unconfirmedFull наборов. Они сохранены на ТСД. Обновите помощник и снова нажмите «Передать наборы»."
-                        log(info);toast(info)
-                    }
                     log("Статусы с ПК: проверено ${report.checked}; не удалось проверить ${report.skipped}.")
                     if(report.skipped>0)toast("Не все статусы обновлены: ${report.skipped}. ${report.firstSkipped?.message.orEmpty()}\nДругие наборы проверены; очередь сохранена.")
                 }
             }catch(e:CancellationException){throw e}
-             catch(e:Exception){if(notify){log("Связь с ПК: ${e.message}. Очередь сохранена.");toast("${e.message}\nНаборы не удалены")}}
-            finally{networkBusy=false;render()}
+             catch(e:Exception){
+                 if(upload)transferStatus(transferSummary()+" ${e.message.orEmpty()} Данные остались на ТСД.")
+                 else if(notify){log("Связь с ПК: ${e.message}. Очередь сохранена.");toast("${e.message}\nНаборы не удалены")}
+             }
+            finally{
+                networkBusy=false
+                readingPcStatuses=false
+                val queued=pendingPcTransfer
+                pendingPcTransfer=null
+                render()
+                if(queued!=null && !halted && !maintenance && !isFinishing && !isDestroyed){
+                    if(pc==queued.second && dialogDepth==0)sync(true,true,queued.first)
+                    else transferStatus("Нажмите «Передать наборы» ещё раз после закрытия текущего окна.")
+                }
+            }
         }
     }
 
@@ -1348,6 +1406,7 @@ class MainActivity:AppCompatActivity() {
         return true
     }
     private fun connectDialog(){
+        if (checkingPcConnection) return
         pairMode=false;pauseFlow()
         val layout=LinearLayout(this);layout.orientation=LinearLayout.VERTICAL;layout.setPadding(24,12,24,12)
         val url=EditText(this).apply{hint="https://192.168.1.10:18765";setText(pc.url)}
@@ -1363,7 +1422,7 @@ class MainActivity:AppCompatActivity() {
             .setNeutralButton(if (hasCamera) "Камера QR" else "Сканировать QR") { _, _ ->
                 scanAfterDismiss = if (hasCamera) ::openPairingCamera else ::startHardwarePairing
             }
-            .setPositiveButton("Сохранить"){_,_->attempt{val c=PcConfig(url.text.toString().trim().trimEnd('/'),key.text.toString().trim(),pin.text.toString().trim());PcClient.validate(c);savePc(c)}}.create()
+            .setPositiveButton("Проверить и сохранить"){_,_->attempt{val c=PcConfig(url.text.toString().trim().trimEnd('/'),key.text.toString().trim(),pin.text.toString().trim());testAndSavePc(c)}}.create()
         if (hasCamera && Build.MODEL.startsWith("M3", ignoreCase = true)) {
             layout.addView(Button(this).apply {
                 text = "QR аппаратным сканером"
@@ -1397,7 +1456,7 @@ class MainActivity:AppCompatActivity() {
     private fun confirmPcPairing(config: PcConfig) {
         guardDialog().setTitle("Подключить этот ПК?")
             .setMessage("Адрес: ${config.url}\nSHA-256: ${config.pin}\n\nСверьте адрес и отпечаток с экраном ПК.")
-            .setNegativeButton("Отмена", null).setPositiveButton("Подключить") { _, _ -> savePc(config) }.show()
+            .setNegativeButton("Отмена", null).setPositiveButton("Подключить") { _, _ -> testAndSavePc(config) }.show()
     }
 
     private fun openPairingCamera() {
@@ -1420,7 +1479,35 @@ class MainActivity:AppCompatActivity() {
                 }, onFailure = { "QR подключения повреждён или содержит неверный адрес." })
             }).also { it.show() }
     }
-    private fun savePc(c:PcConfig){pc=c;prefs.edit().putString("pc_connection",gson.toJson(c)).commit();render();log("Подключение к ПК сохранено: ${c.url}")}
+    private fun testAndSavePc(config: PcConfig) {
+        if (checkingPcConnection) return
+        PcClient.validate(config)
+        checkingPcConnection = true
+        pcConnectionFeedback = "Проверяю ${config.url}…"
+        render()
+        scope.launch {
+            try {
+                withContext(Dispatchers.IO) { PcClient(config).ping() }
+                check(prefs.edit().putString("pc_connection", gson.toJson(config)).commit()) {
+                    "Помощник ответил, но не удалось сохранить адрес подключения."
+                }
+                pc = config
+                pcConnectionFeedback = null
+                log("Связь с помощником подтверждена: ${config.url}")
+                toast("Помощник ответил. Подключение сохранено.")
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                val feedback = "${config.url}. ${error.message.orEmpty()}"
+                pcConnectionFeedback = feedback
+                log("Проверка подключения. $feedback")
+                toast("Подключение не подтверждено. Подробности под кнопкой подключения.")
+            } finally {
+                checkingPcConnection = false
+                render()
+            }
+        }
+    }
     private fun persist(next:Snapshot=snapshot):Boolean=try{store.save(next);true}catch(e:Exception){storageFailure(e);false}
     private fun readStoredQueue():Snapshot=try{store.load()}catch(e:Exception){storageFailure(e);throw e}
     private fun readStoredProfiles():ProfileData=try{profileStore.repository.load()}catch(e:Exception){storageFailure(e);throw e}
@@ -1444,7 +1531,7 @@ class MainActivity:AppCompatActivity() {
         b.root.setBackgroundColor(colors.background);b.workPage.setBackgroundColor(colors.background)
         b.tvAppVersion.setTextColor(colors.foreground)
         listOf(b.tvWorkProfile,b.tvWorkSession,b.tvScanState,b.tvFlowState,b.tvScanHeader,b.tvCurrentSet,b.tvProgress,
-            b.tvQueueHeader,b.tvQueueSelection,b.tvTotalCompletedSets,b.tvNoSignature,b.tvQueue,b.tvLog).forEach{it.setTextColor(colors.foreground)}
+            b.tvQueueHeader,b.tvQueueSelection,b.tvTotalCompletedSets,b.tvNoSignature,b.tvTransferStatus,b.tvQueue,b.tvLog).forEach{it.setTextColor(colors.foreground)}
         b.profilePage.visibility=if(p==null)View.VISIBLE else View.GONE
         b.workPage.visibility=if(p!=null)View.VISIBLE else View.GONE
         b.tvScanResult.visibility=if(p!=null)View.VISIBLE else View.GONE
@@ -1513,12 +1600,15 @@ class MainActivity:AppCompatActivity() {
         listOf<View>(b.etProfileTitle,b.etInn,b.spinnerEnvironment,b.etSetGtin,b.compositionEditor,b.btnScanSetGtin,b.btnCameraSetGtin,b.btnAddCompositionRow,b.btnSaveProfile).forEach{it.isEnabled=!locked}
         b.spinnerProfiles.isEnabled=!locked&&!editorOpen
         b.btnDeleteProfile.isEnabled=!locked&&!editorOpen&&selected in profiles.indices
-        b.tvConnection.text=if(pc.url.isBlank())"ПК не подключён" else "ПК: ${pc.url}"
+        b.btnConnectPc.isEnabled=!checkingPcConnection
+        val currentPc=if(pc.url.isBlank())"ПК не подключён" else "ПК: ${pc.url}"
+        b.tvConnection.text=pcConnectionFeedback?.let { "$currentPc\n$it" } ?: currentPc
         b.tvScanState.text=if(halted)"ОСТАНОВЛЕНО: ошибка сохранения" else if(pairMode)"Сканируйте QR подключения ПК" else if(!sessionReady)"Сначала начните новую сессию" else if(j==null)"Сканируйте DataMatrix НАБОРА" else "Сканируйте пачки: ${j.children.size} / ${j.template.expected.values.sum()}"
         b.tvCurrentSet.text=j?.let{"Набор: ${it.setCode}\nИНН ${it.inn} · ${it.environment}"}?:"Текущий набор не открыт"
         b.tvProgress.text=j?.template?.expected?.entries?.joinToString("\n"){(g,n)->"$g: ${j.children.count{it.substring(2,16)==g}} / $n"}?:"Проверьте шаблон перед сборкой"
         renderQueueViews()
-        b.btnSendDraft.isEnabled=!networkBusy&&!halted&&!maintenance;b.btnRefresh.isEnabled=!networkBusy&&!halted&&!maintenance
+        b.btnSendDraft.isEnabled=(!networkBusy||readingPcStatuses)&&pendingPcTransfer==null&&!halted&&!maintenance
+        b.btnRefresh.isEnabled=!networkBusy&&!halted&&!maintenance
     }
     private fun attempt(block:()->Unit){try{block()}catch(e:Exception){if(e is ProfileStorageException)storageFailure(e);toast(e.message?:"Ошибка");log(e.message?:"Ошибка")}}
 

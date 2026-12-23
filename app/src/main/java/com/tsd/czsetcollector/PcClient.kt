@@ -164,8 +164,12 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
             // A lost POST response may follow a durable enqueue. Never resend; look up this UUID.
             try { return matching(job, parseReply(transport.get("/v1/jobs/${job.id}"), job.id)) }
             catch (lookup: Exception) {
-                throw IllegalStateException("Передача на ПК не подтверждена. Повторная передача не выполнялась. " +
-                    "${diagnostic(lookup).message} Очередь сохранена на ТСД.", lookup)
+                val writeMessage = diagnostic(error).message.orEmpty()
+                val readMessage = diagnostic(lookup).message.orEmpty()
+                val detail = if (writeMessage == readMessage) writeMessage
+                    else "Передача. $writeMessage Проверка приёма. $readMessage"
+                throw PcUnconfirmedTransferException("Передача на ПК не подтверждена. Повторная передача не выполнялась. " +
+                    detail, lookup)
             }
         } catch (error: Exception) { throw diagnostic(error) }
         return matching(job, parseReply(raw, job.id, job.fullCodes?.size))
@@ -219,3 +223,5 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
         return error
     }
 }
+
+internal class PcUnconfirmedTransferException(message: String, cause: Throwable) : IllegalStateException(message, cause)
