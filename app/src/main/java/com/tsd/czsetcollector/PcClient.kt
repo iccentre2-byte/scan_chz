@@ -16,6 +16,9 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.X509TrustManager
 
+internal data class BoxRelabelState(val jobId: String, val newCode: String, val description: String)
+internal data class BoxRelabelSource(val job: Job, val request: BoxRelabelState?)
+
 /** Trust ONLY the exact certificate paired on the PC screen; not a trust-all manager. */
 class PcClient internal constructor(private val config: PcConfig, private val transport: PcHttpTransport) {
     constructor(config: PcConfig) : this(config, createTransport(config))
@@ -72,6 +75,63 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
     fun status(id: String): Job {
         java.util.UUID.fromString(id)
         return parseReply(read { transport.get("/v1/jobs/$id") }, id)
+    }
+
+    internal fun findRelabelSources(old: String): List<BoxRelabelSource> {
+        val raw = try { relabelPost("/v1/relabels/lookup", mapOf("old" to old)) }
+        catch (error: IOException) { throw diagnostic(error) }
+        try {
+            val reply = BackupJson.objectValue(BackupJson.parse(raw))
+            val requests = reply.getAsJsonArray("requests").associate { value ->
+                val request = BackupJson.objectValue(value)
+                val id = BackupJson.string(request, "jobId", 36)
+                require(BackupJson.string(request, "oldCode", 31) == old)
+                val newCode = Codes.normalize(BackupJson.string(request, "newCode", 31))
+                val target = request["targetState"]?.takeUnless { it.isJsonNull }?.asString
+                val issue = BackupJson.string(request, "issue", 3000)
+                val running = BackupJson.boolean(request["running"])
+                val started = BackupJson.boolean(request["started"])
+                val status = when {
+                    target == "VERIFIED" -> "Новый набор сформирован в Честном Знаке."
+                    issue.isNotBlank() -> "В помощнике требуется проверка.\n$issue"
+                    target != null -> "Новый набор: ${Labels.status(target)}."
+                    started && running -> "Помощник ждёт подтверждения расформирования от ЧЗ."
+                    started -> "Расформирование начато. Откройте заявку в помощнике."
+                    running -> "Помощник проверяет набор перед расформированием."
+                    else -> "Заявка на ПК. Ожидает подтверждения с УКЭП."
+                }
+                id to BoxRelabelState(id, newCode, status)
+            }
+            return reply.getAsJsonArray("jobs").map { value ->
+                val id = BackupJson.string(BackupJson.objectValue(value), "id", 36)
+                val job = parseReply(value.toString(), id)
+                require(job.setCode == old && job.status in setOf("VERIFIED", "DISAGGREGATED"))
+                BoxRelabelSource(job, requests[id])
+            }
+        } catch (error: Exception) { throw malformed(error) }
+    }
+
+    internal fun requestRelabel(job: Job, newScan: String) {
+        val expected = Codes.normalize(newScan)
+        val raw = try {
+            relabelPost("/v1/relabels", mapOf("id" to job.id, "old" to job.setCode, "new" to newScan))
+        } catch (error: IOException) {
+            if (runCatching { findRelabelSources(job.setCode).any { it.job.id == job.id && it.request?.newCode == expected } }
+                    .getOrDefault(false)) return
+            throw diagnostic(error)
+        }
+        try {
+            val reply = BackupJson.objectValue(BackupJson.parse(raw))
+            require(BackupJson.string(reply, "jobId", 36) == job.id &&
+                BackupJson.string(reply, "oldCode", 31) == job.setCode && BackupJson.string(reply, "newCode", 31) == expected)
+        } catch (error: Exception) { throw malformed(error) }
+    }
+
+    private fun relabelPost(path: String, payload: Map<String, String>): String = try {
+        transport.post(path, gson.toJson(payload))
+    } catch (error: PcHttpException) {
+        if (error.code == 404) throw IllegalStateException("Обновите помощник ПК для замены кода сформированного набора.", error)
+        throw diagnostic(error)
     }
 
     internal fun uploadMarkingDraft(batch: MarkingBatch): Boolean {

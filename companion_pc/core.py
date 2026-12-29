@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.12'
+VERSION = '1.3.13'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
@@ -182,6 +182,9 @@ class Store:
               job_id TEXT, time REAL, state TEXT, detail TEXT);
             CREATE TABLE IF NOT EXISTS box_transfers(job_id TEXT PRIMARY KEY,
               new_scan TEXT NOT NULL, document_id TEXT, finished INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS box_relabel_requests(job_id TEXT PRIMARY KEY,
+              new_scan TEXT NOT NULL, target_id TEXT, issue TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS box_relabel_targets ON box_relabel_requests(target_id);
             CREATE TABLE IF NOT EXISTS job_problem_codes(job_id TEXT PRIMARY KEY,
               updated REAL NOT NULL, codes TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS job_full_codes(job_id TEXT PRIMARY KEY, codes TEXT NOT NULL);
@@ -335,6 +338,82 @@ class Store:
     def replace_box(self, ident, expected_hash, new):
         return self._replace_code(ident, expected_hash, new)
 
+    def relabel_sources(self, old):
+        old=normalize_code(old)
+        with self.connect() as c:
+            rows=c.execute('''SELECT j.* FROM jobs j JOIN reservations r ON r.job_id=j.id
+                WHERE r.code=? AND json_extract(j.payload,'$.setCode')=?
+                AND j.state IN ('VERIFIED','DISAGGREGATED')''',(old,old))
+            return [self._view(row) for row in rows]
+
+    def request_relabel(self, ident, old, new_scan):
+        old=normalize_code(old)
+        new=normalize_code(new_scan)
+        if old==new: raise ValidationError('Новый код совпадает со старым')
+        with self.lock,self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute('SELECT * FROM jobs WHERE id=?',(ident,)).fetchone()
+            if not row: raise ValidationError('Набор не найден в очереди этого помощника')
+            job=self._view(row)
+            if job['setCode']!=old: raise ValidationError('Старый код не совпадает с набором на ПК')
+            previous=c.execute('SELECT new_scan FROM box_relabel_requests WHERE job_id=?',(ident,)).fetchone()
+            if previous:
+                if normalize_code(previous['new_scan'])!=new:
+                    raise ValidationError('Для старого кода уже есть заявка с другой этикеткой')
+            else:
+                if job['status']!='VERIFIED': raise ValidationError('Сначала подтвердите формирование набора в ЧЗ на ПК')
+                if c.execute('SELECT 1 FROM box_transfers WHERE job_id=?',(ident,)).fetchone():
+                    raise ValidationError('По этому набору уже начата замена в помощнике. Откройте его карточку на ПК')
+                validate_job(dict(job,setCode=new))
+                self.ensure_free_code(c,job['environment'],new)
+                c.execute('INSERT INTO reservations VALUES (?,?,?)',(job['environment'],new,ident))
+                c.execute('INSERT INTO box_relabel_requests(job_id,new_scan) VALUES (?,?)',(ident,new_scan))
+        return self.relabel_request(ident)
+
+    def relabel_request(self, ident):
+        with self.connect() as c:
+            return c.execute('SELECT * FROM box_relabel_requests WHERE job_id=?',(ident,)).fetchone()
+
+    def is_relabel_target(self, ident):
+        with self.connect() as c:
+            return c.execute('SELECT 1 FROM box_relabel_requests WHERE target_id=?',(ident,)).fetchone() is not None
+
+    def relabel_targets(self):
+        with self.connect() as c:
+            return {row['target_id'] for row in c.execute('SELECT target_id FROM box_relabel_requests WHERE target_id IS NOT NULL')}
+
+    def relabel_requests(self, ident=None):
+        with self.connect() as c:
+            rows=c.execute('''SELECT r.*, source.payload, x.document_id AS disaggregation_id,
+                x.job_id AS attempt, target.document_id AS formation_id, target.state AS target_state,
+                target.detail AS target_detail
+                FROM box_relabel_requests r JOIN jobs source ON source.id=r.job_id
+                LEFT JOIN box_transfers x ON x.job_id=r.job_id
+                LEFT JOIN jobs target ON target.id=r.target_id
+                WHERE (? IS NULL OR r.job_id=?) ORDER BY source.updated DESC''',(ident,ident)).fetchall()
+        result=[]
+        for row in rows:
+            source=json.loads(row['payload'])
+            result.append(dict(jobId=row['job_id'],oldCode=source['setCode'],newCode=normalize_code(row['new_scan']),
+                inn=source['inn'],environment=source['environment'],issue=row['issue'],started=row['attempt'] is not None,
+                disaggregationId=row['disaggregation_id'],formationId=row['formation_id'],
+                targetId=row['target_id'],targetState=row['target_state'],targetDetail=row['target_detail']))
+        return result
+
+    def relabel_issue(self, ident, issue):
+        with self.lock,self.connect() as c:
+            c.execute('UPDATE box_relabel_requests SET issue=? WHERE job_id=?',(issue,ident))
+
+    def cancel_relabel(self, job):
+        with self.lock,self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            request=c.execute('SELECT new_scan FROM box_relabel_requests WHERE job_id=?',(job['id'],)).fetchone()
+            if not request or c.execute('SELECT 1 FROM box_transfers WHERE job_id=?',(job['id'],)).fetchone():
+                raise ValidationError('Отменить можно только заявку до отправки расформирования')
+            c.execute('DELETE FROM reservations WHERE environment=? AND code=? AND job_id=?',
+                      (job['environment'],normalize_code(request['new_scan']),job['id']))
+            c.execute('DELETE FROM box_relabel_requests WHERE job_id=?',(job['id'],))
+
     def box_transfer(self, ident):
         with self.connect() as c:
             return c.execute('SELECT * FROM box_transfers WHERE job_id=? AND finished=0',(ident,)).fetchone()
@@ -352,9 +431,13 @@ class Store:
             if not row or row['state']!='VERIFIED' or row['digest']!=job['payloadHash']:
                 raise ValidationError('Исходный набор изменился')
             new=normalize_code(new_scan)
-            self.ensure_free_code(c,job['environment'],new)
+            staged=c.execute('SELECT new_scan FROM box_relabel_requests WHERE job_id=?',(job['id'],)).fetchone()
+            if staged:
+                if normalize_code(staged['new_scan'])!=new: raise ValidationError('Новый код отличается от заявки ТСД')
+            else:
+                self.ensure_free_code(c,job['environment'],new)
+                c.execute('INSERT INTO reservations VALUES (?,?,?)',(job['environment'],new,job['id']))
             c.execute('INSERT INTO box_transfers(job_id,new_scan) VALUES (?,?)',(job['id'],new_scan))
-            c.execute('INSERT INTO reservations VALUES (?,?,?)',(job['environment'],new,job['id']))
 
     def save_box_transfer_document(self, ident, document_id):
         with self.lock,self.connect() as c:
@@ -403,6 +486,7 @@ class Store:
                 detail=f'Расформирован в ЧЗ. {old} → {new}. Новое задание {j["id"]}'
                 if transfer['document_id']: detail+=f'. Документ расформирования {transfer["document_id"]}'
                 c.execute('UPDATE box_transfers SET finished=1 WHERE job_id=?',(ident,))
+                c.execute('UPDATE box_relabel_requests SET target_id=? WHERE job_id=?',(j['id'],ident))
                 c.execute('DELETE FROM reservations WHERE job_id=? AND code<>?',(ident,old))
             else:
                 self.ensure_free_code(c,j['environment'],new)
@@ -658,6 +742,11 @@ class Engine:
                 return 'ЧЗ пока не подтвердил освобождение состава. Повторите проверку позже.'
             released=True
         if released:
+            if saved and any(
+                (info.get('parent') or info.get('parentCis'))==old
+                for code in job['children'] if (info:=records[code].get('info'))
+            ):
+                return 'ЧЗ пока показывает пачки в старой коробке. Ожидается обновление состава.'
             issues=preflight_errors(target,records)
             if issues: raise ValidationError('\n'.join(issues))
             if not saved: self.store.start_box_transfer(job,new_scan)
@@ -690,6 +779,19 @@ class Engine:
             raise ValidationError('Приём документа не подтверждён. Используйте «Проверить расформирование». '+str(e)) from e
         self.store.save_box_transfer_document(job['id'],document_id)
         return 'Документ расформирования принят. Когда ЧЗ обработает его, нажмите «Проверить расформирование».'
+
+    def advance_relabel(self, source, api, signer):
+        """Use a single explicit PC approval for both documents. Return True while release is pending."""
+        request=self.store.relabel_request(source['id'])
+        if not request: raise ValidationError('Заявка с ТСД уже отсутствует')
+        if not request['target_id']:
+            self.transfer_registered_box(source,request['new_scan'],api,signer)
+            request=self.store.relabel_request(source['id'])
+            if not request['target_id']: return True
+        target=self.store.get(request['target_id'])
+        if target['status'] in {'WAITING_SIGNATURE','BLOCKED'} and not target['documentId']:
+            self.submit_document([target['id']],api,signer)
+        return False
 
     def submit(self, ident: str, api: TrueApi, signer):
         return self.submit_many([ident],api,signer)[0]
