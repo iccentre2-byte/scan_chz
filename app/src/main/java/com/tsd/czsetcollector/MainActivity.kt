@@ -99,8 +99,9 @@ class MainActivity:AppCompatActivity() {
     private var activeToast:Toast?=null
     private var cameraDialog: CameraScanDialog? = null
     private var restoredCameraState: Bundle? = null
-    private var deleteScanDialog: AlertDialog? = null
-    private var deleteReader: ((String) -> Unit)? = null
+    private var boxScanDialog: AlertDialog? = null
+    private var boxReader: ((String) -> Unit)? = null
+    private var boxCameraAction: ((List<String>) -> (() -> Unit))? = null
     private var markingDialog: AlertDialog? = null
     private var markingReader: ((String) -> Unit)? = null
     private var markingTransfer = false
@@ -117,8 +118,10 @@ class MainActivity:AppCompatActivity() {
         if (granted) b.root.post { openPairingCamera() }
         else toast("Разрешите доступ к камере для QR помощника.")
     }
-    private val deleteCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted) openDeleteCamera()
+    private val boxCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = boxCameraAction
+        boxCameraAction = null
+        if (granted) action?.let { b.root.post { openBoxCamera(it) } }
         else toast("Разрешите доступ к камере в настройках Android.")
     }
     private val profileCameraPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -299,7 +302,7 @@ class MainActivity:AppCompatActivity() {
         mainHandler.postDelayed(poll,10000)
     }
     override fun onPause(){
-        deleteScanDialog?.dismiss()
+        boxScanDialog?.dismiss()
         markingDialog?.dismiss()
         workScreen.clearFlash();mainHandler.removeCallbacks(endDuplicateFlash)
         foreground=false;mainHandler.removeCallbacks(poll);pairMode=false;pauseFlow();clearScanInput()
@@ -324,6 +327,8 @@ class MainActivity:AppCompatActivity() {
         b.btnViewQueue.setOnClickListener{showQueueViewer()}
         b.btnRemoveSet.setOnClickListener { openDeleteScan() }
         b.btnRemoveSetFromProfiles.setOnClickListener { openDeleteScan() }
+        b.btnReplaceBox.setOnClickListener { openBoxReplacement() }
+        b.btnReplaceBoxFromProfiles.setOnClickListener { openBoxReplacement() }
         b.btnRefreshFromProfiles.setOnClickListener{sync(false,true)}
         b.btnBeginSession.setOnClickListener{attempt{
             check(!maintenance && !halted){"Сначала завершите проверку обновления"}
@@ -513,7 +518,7 @@ class MainActivity:AppCompatActivity() {
     private fun scan(raw:String){
         if(halted || maintenance || !foreground || cameraDialog!=null)return
         markingReader?.let { it(raw); return }
-        deleteReader?.let { it(raw); return }
+        boxReader?.let { it(raw); return }
         if(dialogDepth>0)return
         if(editorOpen && work.profile==null && !pairMode){
             attempt{
@@ -760,7 +765,14 @@ class MainActivity:AppCompatActivity() {
         dialog.show()
     }
 
-    private fun openDeleteScan() {
+    private fun openDeleteScan() = openBoxScan("Удалить набор", "Считайте Data Matrix коробки ранее собранного набора.") { codes ->
+        val found = CollectedSetRemoval.matchingBoxes(snapshot, codes)
+        require(found.isNotEmpty()) { "Такой коробки нет среди готовых наборов на ТСД." }
+        val next: () -> Unit = { chooseSetForRemoval(found) }
+        next
+    }
+
+    private fun openBoxScan(title: String, message: String, accept: (List<String>) -> (() -> Unit)) {
         if (!foreground || !canRemoveSets()) return
         clearScanInput()
         val input = EditText(this).apply {
@@ -772,14 +784,14 @@ class MainActivity:AppCompatActivity() {
         }
         lateinit var dialog: AlertDialog
         var openCameraAfterDismiss = false
-        val readInput = Runnable { deleteReader?.invoke(input.text.toString()) }
+        val readInput = Runnable { boxReader?.invoke(input.text.toString()) }
         val builder = guardDialog(onDismiss = {
             mainHandler.removeCallbacks(readInput)
-            deleteReader = null
-            deleteScanDialog = null
-            if (openCameraAfterDismiss) openDeleteCamera()
-        }).setTitle("Удалить набор")
-            .setMessage("Считайте Data Matrix коробки ранее собранного набора.")
+            boxReader = null
+            boxScanDialog = null
+            if (openCameraAfterDismiss) openBoxCamera(accept)
+        }).setTitle(title)
+            .setMessage(message)
             .setView(input)
             .setNegativeButton("Отмена", null)
             .setPositiveButton("Найти", null)
@@ -787,22 +799,16 @@ class MainActivity:AppCompatActivity() {
             builder.setNeutralButton("Камера") { _, _ -> openCameraAfterDismiss = true }
         }
         dialog = builder.create()
-        deleteScanDialog = dialog
-        deleteReader = { raw ->
-            val code = runCatching { Codes.normalize(raw) }.getOrNull()
-            if (code == null) {
-                toast("Считайте полный Data Matrix коробки.")
-            } else {
-                val found = CollectedSetRemoval.matchingBoxes(snapshot, listOf(code))
-                if (found.isEmpty()) {
-                    toast("Такой коробки нет среди готовых наборов на ТСД.")
-                    input.selectAll()
-                } else {
-                    scanEcho.accept(code, SystemClock.elapsedRealtime())
-                    deleteReader = null
-                    dialog.dismiss()
-                    b.root.post { chooseSetForRemoval(found) }
-                }
+        boxScanDialog = dialog
+        boxReader = { raw ->
+            runCatching { Codes.normalize(raw) to accept(listOf(raw)) }.onSuccess { (code, next) ->
+                scanEcho.accept(code, SystemClock.elapsedRealtime())
+                boxReader = null
+                dialog.dismiss()
+                b.root.post { next() }
+            }.onFailure {
+                toast(it.message ?: "Считайте Data Matrix коробки.")
+                input.selectAll()
             }
         }
         input.setOnEditorActionListener { _, action, event ->
@@ -829,23 +835,28 @@ class MainActivity:AppCompatActivity() {
         dialog.show()
     }
 
-    private fun openDeleteCamera() {
+    private fun openBoxCamera(accept: (List<String>) -> (() -> Unit)) {
         if (!foreground || !canRemoveSets()) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
-            deleteCameraPermission.launch(Manifest.permission.CAMERA)
+            boxCameraAction = accept
+            boxCameraPermission.launch(Manifest.permission.CAMERA)
             return
         }
         val plan = CameraSession(Template(), "production", null, null, null, emptyList())
+        var lastRejection: String? = null
         cameraDialog = CameraScanDialog(this, plan, null,
             reservedCodes = { emptySet() }, onCheckFirstProfile = { false },
             onOpened = {}, onPacksAccepted = {}, onTestAssembled = {},
-            onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыт режим удаления")) },
+            onSave = { _, _, _ -> Result.failure(IllegalStateException("Открыт режим чтения кода коробки")) },
             onDismiss = { cameraDialog = null; if (!isDestroyed && !isFinishing) render() },
             onIdentifyBoxes = { codes ->
-                val found = CollectedSetRemoval.matchingBoxes(snapshot, codes)
-                if (found.isNotEmpty()) {
+                runCatching { accept(codes) }.onSuccess { next ->
                     cameraDialog?.dismiss()
-                    b.root.post { chooseSetForRemoval(found) }
+                    b.root.post { next() }
+                }.onFailure {
+                    val message = it.message
+                    if (message != null && message != lastRejection) toast(message)
+                    lastRejection = message
                 }
             }
         ).also { it.show() }
@@ -858,6 +869,51 @@ class MainActivity:AppCompatActivity() {
         val title = session?.profile?.title ?: profiles.firstOrNull { WorkSession.matches(it, job) }?.title ?: "Сохранённый набор"
         val environment = if (job.environment == "production") "Реальный контур" else "Песочница"
         return "«${title}» · ИНН ${job.inn}\n${environment} · ${job.children.size} пач.\nКод коробки …${job.setCode.takeLast(8)}"
+    }
+
+    private fun openBoxReplacement() = openBoxScan("Заменить код коробки", "Считайте старую этикетку закрытой коробки.") { codes ->
+        val found = CollectedSetRemoval.matchingBoxes(snapshot, codes)
+        require(found.isNotEmpty()) { "Такой коробки нет среди готовых наборов на ТСД." }
+        val next: () -> Unit = {
+            if (found.size == 1) readNewBoxCode(found.single())
+            else guardDialog().setTitle("Выберите набор")
+                .setItems(found.map(::describeForRemoval).toTypedArray()) { _, which ->
+                    b.root.post { readNewBoxCode(found[which]) }
+                }.setNegativeButton("Отмена", null).show()
+        }
+        next
+    }
+
+    private fun readNewBoxCode(job: Job) {
+        if (!foreground || !canRemoveSets()) return
+        if (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true) {
+            val hint = when {
+                job.status == "DISAGGREGATED" -> "Этот код уже расформирован. Найдите код новой коробки в помощнике ПК."
+                job.status == "VERIFIED" -> "Откройте карточку набора в разделе «Обработанные» помощника ПК и нажмите «Заменить код коробки». Состав будет перенесён после подтверждения расформирования в ЧЗ."
+                job.documentId != null || job.status in setOf("SUBMITTING", "SUBMITTED", "PROCESSING", "UNKNOWN", "CHECK_REQUIRED") ->
+                    "Сначала проверьте в помощнике ПК результат отправки документа в Честный Знак."
+                else -> "Проверьте исходный набор в помощнике ПК. Если отправка в ЧЗ ещё не началась, замените код в его карточке."
+            }
+            guardDialog().setTitle("Проверьте статус перед заменой").setMessage(hint)
+                .setPositiveButton("Понятно", null).show()
+            return
+        }
+        openBoxScan("Считайте новую этикетку", "Используйте свободный код того же GTIN. Пачки остаются в закрытой коробке.") { codes ->
+            val candidates = codes.mapNotNull { raw ->
+                runCatching { Codes.normalize(raw) }.getOrNull()?.let { it to raw }
+            }.groupBy({ it.first }, { it.second })
+            require(candidates.size == 1) { "Оставьте в кадре только новую этикетку коробки." }
+            val readings = candidates.values.single()
+            val raw = readings.firstOrNull { MarkingCode.captured(it) != null } ?: readings.first()
+            val code = CollectedSetRemoval.validateNewBox(snapshot, job, raw)
+            val next: () -> Unit = {
+                if (foreground && canRemoveSets()) guardDialog().setTitle("Подтвердить замену этикетки?")
+                    .setMessage("${describeForRemoval(job)}\nНовый код …${code.takeLast(8)}.\n\nПодтвердите, что новая этикетка нанесена на эту коробку, а прежний код закрыт.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Заменить") { _, _ -> b.root.post { applyLocalSetChange(job, raw) } }.show()
+            }
+            next
+        }
     }
 
     private fun chooseSetForRemoval(matches: List<Job>) {
@@ -885,15 +941,15 @@ class MainActivity:AppCompatActivity() {
         guardDialog().setTitle("Удалить этот набор?")
             .setMessage("${describeForRemoval(job)}\n\n${warning}Набор и его состав исчезнут из очереди ТСД.")
             .setNegativeButton("Отмена", null)
-            .setPositiveButton("Удалить") { _, _ -> b.root.post { deleteCollectedSet(job) } }.show()
+            .setPositiveButton("Удалить") { _, _ -> b.root.post { applyLocalSetChange(job) } }.show()
     }
 
-    private fun deleteCollectedSet(job: Job) {
+    private fun applyLocalSetChange(job: Job, replacement: String? = null) {
         if (!foreground || !canRemoveSets()) return
         val config = pc
         val paired = config.url.isNotBlank()
         if (!CollectedSetRemoval.requiresPcCheck(job, paired)) {
-            attempt { commitSetRemoval(job, paired, absentOnPc = false) }
+            attempt { commitLocalSetChange(job, paired, absentOnPc = false, replacement = replacement) }
             return
         }
         if (!paired) {
@@ -906,12 +962,12 @@ class MainActivity:AppCompatActivity() {
             try {
                 val absent = withContext(Dispatchers.IO) { PcClient(config).confirmsAbsent(job.id) }
                 if (halted || maintenance || !foreground || pc != config) return@launch
-                if (absent) commitSetRemoval(job, paired, absentOnPc = true)
+                if (absent) commitLocalSetChange(job, paired, absentOnPc = true, replacement = replacement)
                 else toast("Набор найден в очереди помощника ПК. Его копия на ТСД сохранена.")
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                toast("Удаление не выполнено. ${error.message.orEmpty()}")
+                toast(error.message ?: "Действие с набором не выполнено.")
             } finally {
                 networkBusy = false
                 render()
@@ -919,12 +975,14 @@ class MainActivity:AppCompatActivity() {
         }
     }
 
-    private fun commitSetRemoval(job: Job, paired: Boolean, absentOnPc: Boolean) {
-        val next = CollectedSetRemoval.remove(snapshot, job, paired, absentOnPc)
+    private fun commitLocalSetChange(job: Job, paired: Boolean, absentOnPc: Boolean, replacement: String?) {
+        val next = if (replacement == null) CollectedSetRemoval.remove(snapshot, job, paired, absentOnPc)
+            else CollectedSetRemoval.replaceBox(snapshot, job, replacement, paired, absentOnPc)
         if (!persist(next)) return
         snapshot = next
-        showScanResult("Набор удалён из очереди.")
-        toast("Набор удалён из очереди.")
+        val message = if (replacement == null) "Набор удалён из очереди." else "Код коробки заменён. В наборе ${job.children.size} пач."
+        showScanResult(message)
+        toast(message)
     }
 
     private var dismissedCameraProfileGtin: String? = null
@@ -1145,7 +1203,7 @@ class MainActivity:AppCompatActivity() {
             WorkSession.matches(checkNotNull(profile),it) && ((!it.uploaded && it.status=="LOCAL_READY") ||
                 (it.uploaded && !it.fullCodes.isNullOrEmpty() && it.fullCodesOnPc!=true))
         }.sortedBy { it.uploaded } else emptyList()
-        val toRead=if(upload) emptyList() else statusReads.batch(snapshot.jobs)
+        val toRead=if(upload) emptyList() else statusReads.batch(snapshot.jobs,includeVerified=notify)
         if(toUpload.isEmpty()&&toRead.isEmpty()){
             if (upload) {
                 val waitingElsewhere=snapshot.jobs.count { !it.uploaded && it.status=="LOCAL_READY" }
@@ -1561,6 +1619,8 @@ class MainActivity:AppCompatActivity() {
         b.btnViewQueue.isEnabled=!editorOpen&&!halted
         b.btnRemoveSet.isEnabled=canRemoveSets()
         b.btnRemoveSetFromProfiles.isEnabled=canRemoveSets()
+        b.btnReplaceBox.isEnabled=canRemoveSets()
+        b.btnReplaceBoxFromProfiles.isEnabled=canRemoveSets()
         b.btnRefreshFromProfiles.isEnabled=!editorOpen&&!halted&&!maintenance&&!networkBusy
         val updateAvailable = !editorOpen && !halted && !maintenance && !networkBusy && !updateBusy
         b.btnCheckUpdate.isEnabled = updateAvailable

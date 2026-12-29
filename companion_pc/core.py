@@ -16,21 +16,22 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.11'
+VERSION = '1.3.12'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
 MAX_SELECTION = 500
 FULL_CODE = re.compile(r'01[0-9]{14}21[!-~]{13}\x1d(?:93[!-~]{4}|91[!-~]{4}\x1d92[!-~]{44})')
 STATES = {'WAITING_SIGNATURE','SUBMITTING','SUBMITTED','PROCESSING',
-          'VERIFIED','REJECTED','UNKNOWN','BLOCKED','CHECK_REQUIRED','CANCELLED_LOCAL'}
+          'VERIFIED','REJECTED','UNKNOWN','BLOCKED','CHECK_REQUIRED','CANCELLED_LOCAL','DISAGGREGATED'}
 STATUS_RU = {'WAITING_SIGNATURE':'Ожидает подписи на ПК', 'SUBMITTING':'Отправляется',
              'SUBMITTED':'Передан в ЧЗ — результат ещё не проверен', 'PROCESSING':'Последняя проверка: ЧЗ обрабатывает',
              'VERIFIED':'Сформирован: состав проверен', 'REJECTED':'Отклонён ЧЗ',
              'UNKNOWN':'Результат отправки неизвестен — НЕ повторять',
              'BLOCKED':'Не отправлен: требуется исправление',
              'CHECK_REQUIRED':'Требуется проверка результата',
-             'CANCELLED_LOCAL':'Отменён на ПК до отправки в ЧЗ'}
+             'CANCELLED_LOCAL':'Отменён на ПК до отправки в ЧЗ',
+             'DISAGGREGATED':'Расформирован в ЧЗ'}
 
 class ValidationError(ValueError): pass
 class ApiError(RuntimeError):
@@ -155,13 +156,13 @@ def batch_product_bytes(jobs: list[dict]) -> bytes:
     return content
 
 
-def make_envelope(content: bytes, signature: str) -> dict:
+def make_envelope(content: bytes, signature: str, document_type='SETS_AGGREGATION') -> dict:
     if not isinstance(signature,str): raise ValidationError('Подпись должна быть строкой Base64')
     signature=''.join(signature.split())
     try:
         if len(base64.b64decode(signature, validate=True))<32: raise ValueError()
     except (ValueError,TypeError): raise ValidationError('Пустая или неверная подпись УКЭП')
-    return dict(document_format='MANUAL',type='SETS_AGGREGATION',
+    return dict(document_format='MANUAL',type=document_type,
                 product_document=base64.b64encode(content).decode('ascii'),signature=signature)
 
 
@@ -179,6 +180,8 @@ class Store:
               job_id TEXT NOT NULL, PRIMARY KEY(environment,code));
             CREATE TABLE IF NOT EXISTS events(n INTEGER PRIMARY KEY AUTOINCREMENT,
               job_id TEXT, time REAL, state TEXT, detail TEXT);
+            CREATE TABLE IF NOT EXISTS box_transfers(job_id TEXT PRIMARY KEY,
+              new_scan TEXT NOT NULL, document_id TEXT, finished INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS job_problem_codes(job_id TEXT PRIMARY KEY,
               updated REAL NOT NULL, codes TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS job_full_codes(job_id TEXT PRIMARY KEY, codes TEXT NOT NULL);
@@ -327,26 +330,84 @@ class Store:
             c.execute('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',(ident,time.time(),'CANCELLED_LOCAL','Локальная отмена до отправки'))
         return self.get(ident)
     def replace_child(self, ident, expected_hash, old, new):
-        """Local correction: retain old UUID as cancelled; create a new job atomically."""
-        scanned=new.strip(' \r\n\t') if isinstance(new,str) else ''
-        if scanned.startswith((']d2',']Q3',']C1',']e0')): scanned=scanned[3:]
-        old,new=normalize_code(old),normalize_code(new)
-        if old==new: raise ValidationError('Новый код совпадает со старым')
+        return self._replace_code(ident, expected_hash, new, old_child=normalize_code(old))
+
+    def replace_box(self, ident, expected_hash, new):
+        return self._replace_code(ident, expected_hash, new)
+
+    def box_transfer(self, ident):
+        with self.connect() as c:
+            return c.execute('SELECT * FROM box_transfers WHERE job_id=? AND finished=0',(ident,)).fetchone()
+
+    def pending_box_transfers(self):
+        with self.connect() as c:
+            rows=c.execute('SELECT job_id,new_scan,document_id FROM box_transfers WHERE finished=0').fetchall()
+        return {row['job_id']:{'newCode':normalize_code(row['new_scan']),'documentId':row['document_id']} for row in rows}
+
+    def start_box_transfer(self, job, new_scan):
+        """Reserve both labels and persist the intent before any submit attempt."""
+        with self.lock,self.connect() as c:
+            c.execute('BEGIN IMMEDIATE')
+            row=c.execute('SELECT state,digest FROM jobs WHERE id=?',(job['id'],)).fetchone()
+            if not row or row['state']!='VERIFIED' or row['digest']!=job['payloadHash']:
+                raise ValidationError('Исходный набор изменился')
+            new=normalize_code(new_scan)
+            self.ensure_free_code(c,job['environment'],new)
+            c.execute('INSERT INTO box_transfers(job_id,new_scan) VALUES (?,?)',(job['id'],new_scan))
+            c.execute('INSERT INTO reservations VALUES (?,?,?)',(job['environment'],new,job['id']))
+
+    def save_box_transfer_document(self, ident, document_id):
+        with self.lock,self.connect() as c:
+            c.execute('UPDATE box_transfers SET document_id=? WHERE job_id=? AND finished=0',(document_id,ident))
+
+    def finish_box_transfer(self, job, new_scan):
+        return self._replace_code(job['id'],job['payloadHash'],new_scan,registered=True)
+
+    @staticmethod
+    def ensure_free_code(c, environment, code):
+        other=c.execute('SELECT job_id FROM reservations WHERE environment=? AND code=?',(environment,code)).fetchone()
+        if other: raise ValidationError('Новый КИЗ уже зарезервирован другим заданием: '+other[0])
+
+    def _replace_code(self, ident, expected_hash, new, *, old_child=None, registered=False):
+        """Archive the old job and create the corrected draft in a single transaction."""
+        replacing_box=old_child is None
+        allowed={'VERIFIED'} if registered else {'WAITING_SIGNATURE','BLOCKED'} if replacing_box else {'BLOCKED'}
         with self.lock,self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             row=c.execute('SELECT * FROM jobs WHERE id=?',(ident,)).fetchone()
-            if not row or row['digest']!=expected_hash or row['state']!='BLOCKED' or row['document_id']:
-                raise ValidationError('Заменять можно только вложение заблокированного неотправленного набора')
+            if not row or row['digest']!=expected_hash or row['state'] not in allowed or (row['document_id'] and not registered):
+                raise ValidationError('Набор изменился или больше недоступен для замены')
+            transfer=None
+            if registered:
+                transfer=c.execute('SELECT * FROM box_transfers WHERE job_id=? AND finished=0',(ident,)).fetchone()
+                if not transfer: raise ValidationError('Нет незавершённой замены')
+            scanned=new.strip(' \r\n\t') if isinstance(new,str) else ''
+            if scanned.startswith((']d2',']Q3',']C1',']e0')): scanned=scanned[3:]
+            new=normalize_code(new)
             j=json.loads(row['payload'])
-            if old not in j['children']: raise ValidationError('Старый КИЗ отсутствует в составе')
-            j['children']=[new if code==old else code for code in j['children']]
+            old=j['setCode'] if replacing_box else old_child
+            if old==new: raise ValidationError('Новый код совпадает со старым')
+            if replacing_box:
+                j['setCode']=new
+            else:
+                if old not in j['children']: raise ValidationError('Старый КИЗ отсутствует в составе')
+                j['children']=[new if code==old else code for code in j['children']]
             j['id']=str(uuid.uuid4());j=validate_job(j)
-            other=c.execute('SELECT job_id FROM reservations WHERE environment=? AND code=?',(j['environment'],new)).fetchone()
-            if other: raise ValidationError('Новый КИЗ уже зарезервирован другим заданием: '+other[0])
             now=time.time()
-            detail='Локальная замена КИЗ: '+old+' → '+new+'; новое задание '+j['id']
-            c.execute("UPDATE jobs SET state='CANCELLED_LOCAL',detail=?,updated=? WHERE id=?",(detail,now,ident))
-            c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
+            label='кода коробки' if replacing_box else 'КИЗ'
+            detail=f'Локальная замена {label}. {old} → {new}. Новое задание {j["id"]}'
+            archived='CANCELLED_LOCAL'
+            if transfer:
+                if new!=normalize_code(transfer['new_scan']): self.ensure_free_code(c,j['environment'],new)
+                archived='DISAGGREGATED'
+                detail=f'Расформирован в ЧЗ. {old} → {new}. Новое задание {j["id"]}'
+                if transfer['document_id']: detail+=f'. Документ расформирования {transfer["document_id"]}'
+                c.execute('UPDATE box_transfers SET finished=1 WHERE job_id=?',(ident,))
+                c.execute('DELETE FROM reservations WHERE job_id=? AND code<>?',(ident,old))
+            else:
+                self.ensure_free_code(c,j['environment'],new)
+                c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
+            c.execute('UPDATE jobs SET state=?,detail=?,updated=? WHERE id=?',(archived,detail,now,ident))
             payload=dumps(j); digest=hashlib.sha256(payload.encode()).hexdigest()
             c.execute('INSERT INTO jobs VALUES(?,?,?,?,?,?,?)',(j['id'],payload,digest,'WAITING_SIGNATURE','Создано исправленное задание. В ЧЗ не отправлено.',None,now))
             saved=c.execute('SELECT codes FROM job_full_codes WHERE job_id=?',(ident,)).fetchone()
@@ -355,7 +416,7 @@ class Store:
             if retained:
                 c.execute('INSERT INTO job_full_codes (job_id,codes) VALUES (?,?)',(j['id'],dumps(retained)))
             c.executemany('INSERT INTO reservations VALUES(?,?,?)',[(j['environment'],code,j['id']) for code in [j['setCode']]+j['children']])
-            c.executemany('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',[(ident,now,'CANCELLED_LOCAL',detail),(j['id'],now,'WAITING_SIGNATURE','Замена из '+ident)])
+            c.executemany('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',[(ident,now,archived,detail),(j['id'],now,'WAITING_SIGNATURE','Замена из '+ident)])
         return self.get(j['id'])
 
     def change_many(self, jobs, state, detail='', document_id=None, allowed=None):
@@ -563,6 +624,73 @@ def document_status(raw: Any) -> tuple[str,str]:
 
 class Engine:
     def __init__(self,store: Store): self.store=store
+
+    def transfer_registered_box(self, job, new_scan, api, signer):
+        saved=self.store.box_transfer(job['id'])
+        if saved and not new_scan:
+            new_scan=saved['new_scan']
+        elif saved and new_scan==normalize_code(saved['new_scan']):
+            new_scan=saved['new_scan']  # Preserve the original full scan on a plain status check.
+        if job['status']!='VERIFIED': raise ValidationError('Набор уже не доступен для замены')
+        new=normalize_code(new_scan)
+        old=job['setCode']
+        if new==old: raise ValidationError('Новый код совпадает со старым')
+        target=validate_job(dict(job,setCode=new))
+        records=inspect_with_api(api,[old,new,*job['children']])
+        source=records[old].get('info') or {}
+        if source.get('ownerInn')!=job['inn'] or 'SET' not in (source.get('packageType'),source.get('packType')):
+            raise ValidationError('ЧЗ не подтвердил тип и владельца старого кода коробки')
+        if source.get('parent') or source.get('parentCis'):
+            raise ValidationError('Старый набор вложен в другую упаковку. Сначала извлеките его в ЧЗ')
+        children=child_codes(source)
+        released=not children and source.get('status') in {'DISAGGREGATION','RETIRED','WRITTEN_OFF'}
+        if saved and not released:
+            if not saved['document_id']:
+                return 'Ответ на отправку не сохранён. Проверьте документ в ЛК ЧЗ. Повторной отправки не будет.'
+            try:
+                status,detail=document_status(api.document_info(saved['document_id']))
+            except ApiError as e:
+                if e.http_status!=404: raise
+                return 'Документ пока не найден. Проверьте его в ЛК ЧЗ или повторите проверку позже.'
+            if status in {'CHECKED_NOT_OK','PARSE_ERROR','PROCESSING_ERROR','CANCELLED'}:
+                raise ValidationError(f'ЧЗ отклонил расформирование ({status}). {detail}\nПроверьте документ в ЛК ЧЗ. После ручного расформирования нажмите «Проверить расформирование».')
+            if status!='CHECKED_OK' or children:
+                return 'ЧЗ пока не подтвердил освобождение состава. Повторите проверку позже.'
+            released=True
+        if released:
+            issues=preflight_errors(target,records)
+            if issues: raise ValidationError('\n'.join(issues))
+            if not saved: self.store.start_box_transfer(job,new_scan)
+            self.store.finish_box_transfer(job,new_scan)
+            return 'Состав перенесён. Новый набор находится во вкладке «Ожидают подписи».'
+
+        verify_set(job,{old:source})
+        if source.get('statusEx') not in (None,'','EMPTY','WAIT_TRANSFER_TO_OWNER'):
+            raise ValidationError('Особое состояние старого набора: '+str(source['statusEx']))
+        # Before signing, confirm each pack belongs to the old box and is eligible once removed.
+        detached=dict(records)
+        for code in job['children']:
+            info=(records[code].get('info') or {}).copy()
+            parent=info.pop('parent',None) or info.get('parentCis')
+            if not parent or normalize_code(parent)!=old:
+                raise ValidationError('ЧЗ не подтвердил вложение в старую коробку: '+code)
+            info.pop('parentCis',None)
+            detached[code]={'info':info}
+        issues=preflight_errors(target,detached)
+        if issues: raise ValidationError('\n'.join(issues))
+        content=dumps({'participant_inn':job['inn'],'products_list':[{'uitu':old}]}).encode('utf-8')
+        envelope=make_envelope(content,signer.sign(content,detached=True),'DISAGGREGATION_DOCUMENT')
+        self.store.start_box_transfer(job,new_scan)
+        try:
+            result=api.call('POST','/lk/documents/create?pg=grocery',envelope)
+            if isinstance(result,dict):
+                result=result.get('value') or result.get('document_id') or result.get('documentId')
+            document_id=str(uuid.UUID(str(result)))
+        except Exception as e:
+            raise ValidationError('Приём документа не подтверждён. Используйте «Проверить расформирование». '+str(e)) from e
+        self.store.save_box_transfer_document(job['id'],document_id)
+        return 'Документ расформирования принят. Когда ЧЗ обработает его, нажмите «Проверить расформирование».'
+
     def submit(self, ident: str, api: TrueApi, signer):
         return self.submit_many([ident],api,signer)[0]
     def submit_many(self, idents: list[str], api: TrueApi, signer):
@@ -622,7 +750,7 @@ class Engine:
         validate_batch(jobs)
         groups=collections.defaultdict(list)
         for j in jobs:
-            if j['status'] not in {'CANCELLED_LOCAL','VERIFIED'}:
+            if j['status'] not in {'CANCELLED_LOCAL','VERIFIED','DISAGGREGATED'}:
                 groups[j['documentId']].append(j)
         for doc,group in groups.items():
             if not doc:

@@ -32,6 +32,7 @@
                 <Button android:id="@+id/btnSharedCatalog" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Общие наборы и поиск пачек" android:minHeight="48dp" />
                 <Button android:id="@+id/btnMarkingDraft" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Полные коды для отчёта о нанесении" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRemoveSetFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
+                <Button android:id="@+id/btnReplaceBoxFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Заменить код коробки" android:minHeight="48dp" />
                 <Button android:id="@+id/btnRefreshFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />
                 <Button android:id="@+id/btnUpdateFromProfiles" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Проверить обновление на GitHub" android:minHeight="48dp" />
                 <LinearLayout android:id="@+id/profileEditor" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical" android:visibility="gone">
@@ -76,6 +77,7 @@
                 <TextView android:id="@+id/tvQueueSelection" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Текущая сессия" android:textSize="15sp" android:paddingTop="6dp" android:paddingBottom="6dp" />
                 <TextView android:id="@+id/tvTotalCompletedSets" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Готовых наборов: 0" android:textSize="14sp" android:paddingTop="7dp" android:paddingBottom="7dp" android:textIsSelectable="true" />
                 <Button android:id="@+id/btnRemoveSet" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Удалить набор" android:minHeight="48dp" />
+                <Button android:id="@+id/btnReplaceBox" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Заменить код коробки" android:minHeight="48dp" />
                 <Button android:id="@+id/btnSendDraft" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Передать наборы рабочего профиля на ПК" android:minHeight="48dp" />
                 <TextView android:id="@+id/tvTransferStatus" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" android:textSize="15sp" android:paddingVertical="6dp" android:accessibilityLiveRegion="polite" android:textIsSelectable="true" />
                 <Button android:id="@+id/btnRefresh" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="Обновить статусы с ПК" android:minHeight="48dp" />

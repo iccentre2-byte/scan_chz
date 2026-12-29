@@ -45,6 +45,17 @@ class HttpTests(unittest.TestCase):
             signer.assert_not_called();api.assert_not_called()
     def test_unauthorized_inbox(self):
         self.assertEqual(self.request(True,'/v1/jobs',job(),False)[0],401);self.assertEqual(self.state.store.all(),[])
+    def test_box_relabel_requires_local_operator_confirmation(self):
+        original=job()
+        row=self.state.store.enqueue(original)
+        new=original['setCode'][:18]+'0000000000999'
+        request={'id':row['id'],'hash':row['payloadHash'],'new':new,'confirmed':True}
+        self.assertEqual(self.request(True,'/api/replace-box',request)[0],404)
+        self.assertEqual(self.request(False,'/api/replace-box',dict(request,confirmed=False))[0],400)
+        status,response=self.request(False,'/api/replace-box',request)
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(response)['job']['children'],original['children'])
+        self.assertEqual(self.state.store.get(row['id'])['status'],'CANCELLED_LOCAL')
     def test_full_codes_upload_export_and_retry_do_not_change_the_set_document(self):
         j=job()
         first=j['children'][0]
@@ -75,6 +86,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(True,'/api/submit',{'confirmed':True})[0],404)
         self.assertEqual(self.request(True,'/api/certificates',{})[0],404)
         self.assertEqual(self.request(True,'/api/login-check',{'confirmed':True})[0],404)
+        self.assertEqual(self.request(True,'/api/transfer-box',{'confirmed':True})[0],404)
     def test_admin_requires_secret(self):
         self.assertEqual(self.request(False,'/api/state',auth=False)[0],401)
     def test_catalog_is_shared_only_by_authenticated_clients(self):
@@ -98,6 +110,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(False,'/api/submit',{'confirmed':False})[0],400)
         with patch('server.WindowsSigner') as signer,patch('server.TrueApi') as api:
             self.assertEqual(self.request(False,'/api/login-check',{'confirmed':False})[0],400)
+            self.assertEqual(self.request(False,'/api/transfer-box',{'confirmed':False})[0],400)
             signer.assert_not_called();api.assert_not_called()
     def test_cached_state_explains_missing_session_without_authenticating(self):
         self.state.store.enqueue(job())

@@ -7,7 +7,7 @@ object QueueBackup {
     const val FORMAT = "cz-queue-backup"
     private val gson = Gson()
     private val states = setOf("COLLECTING", "LOCAL_READY", "WAITING_SIGNATURE", "SUBMITTING", "SUBMITTED",
-        "PROCESSING", "VERIFIED", "REJECTED", "UNKNOWN", "BLOCKED", "CANCELLED_LOCAL", "CHECK_REQUIRED")
+        "PROCESSING", "VERIFIED", "REJECTED", "UNKNOWN", "BLOCKED", "CANCELLED_LOCAL", "CHECK_REQUIRED", "DISAGGREGATED")
 
     fun encode(snapshot: Snapshot): String {
         val payload = gson.toJson(snapshot)

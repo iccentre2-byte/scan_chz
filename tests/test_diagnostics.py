@@ -1,5 +1,5 @@
 """Read-only synthetic regression tests for per-code diagnostics and local correction."""
-import tempfile, unittest
+import base64, json, tempfile, unittest, uuid
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -9,6 +9,81 @@ from core import Store, Engine, TrueApi, ValidationError, ApiError
 from server import State
 
 class DiagnosticTests(unittest.TestCase):
+    def test_registered_box_transfer_saves_intent_and_checks_release_before_creating_draft(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'queue.sqlite3'
+            store=Store(path)
+            j=job()
+            new=cis(j['setCode'][2:16],9002)
+            pack=j['children'][0]+'\x1d93ABCD'
+            store.enqueue(dict(j,fullCodes=[pack]))
+            old_doc=str(uuid.uuid4())
+            store.change(j['id'],'VERIFIED',document_id=old_doc)
+            row=store.get(j['id'])
+            records=infos(j,complete=True)
+            records[new]=dict(records[j['setCode']],status='APPLIED',child=[])
+            for code in j['children']: records[code]['parent']=j['setCode']
+            signer=FakeSigner()
+            doc=str(uuid.uuid4())
+            calls=[]
+            def send(method,path,payload):
+                self.assertEqual((method,path),('POST','/lk/documents/create?pg=grocery'))
+                self.assertIsNotNone(Store(store.path).box_transfer(j['id']))
+                calls.append(payload)
+                return {'value':doc}
+            document={'status':'IN_PROGRESS'}
+            api=SimpleNamespace(codes=lambda codes:{c:records[c] for c in codes},call=send,document_info=lambda _:document)
+            new_scan=new+'\x1d93EFGH'
+            records[new]['status']='EMITTED'
+            with self.assertRaisesRegex(ValidationError,'Нанесён'):
+                Engine(store).transfer_registered_box(row,new_scan,api,signer)
+            self.assertEqual(calls,[])
+            self.assertIsNone(store.box_transfer(j['id']))
+            records[new]['status']='APPLIED'
+            Engine(store).transfer_registered_box(row,new_scan,api,signer)
+            self.assertEqual(calls[0]['type'],'DISAGGREGATION_DOCUMENT')
+            self.assertEqual(json.loads(base64.b64decode(calls[0]['product_document'])),
+                             {'participant_inn':j['inn'],'products_list':[{'uitu':j['setCode']}]})
+            reopened=Store(path)
+            Engine(reopened).transfer_registered_box(row,None,api,signer)
+            self.assertEqual(len(reopened.all()),1)
+            document['status']='CHECKED_OK'
+            records[j['setCode']]['child']=[]
+            with self.assertRaisesRegex(ValidationError,'Уже вложен'):
+                Engine(reopened).transfer_registered_box(row,None,api,signer)
+            for code in j['children']: records[code].pop('parent')
+            Engine(reopened).transfer_registered_box(row,new,api,signer)
+            self.assertEqual(len(calls),1)
+            self.assertEqual(len(signer.calls),1)
+            self.assertEqual(reopened.get(j['id'])['status'],'DISAGGREGATED')
+            self.assertEqual(reopened.get(j['id'])['documentId'],old_doc)
+            fixed=next(job for job in reopened.all() if job['id']!=j['id'])
+            self.assertEqual((fixed['status'],fixed['setCode'],fixed['children']),('WAITING_SIGNATURE',new,j['children']))
+            self.assertEqual(set(reopened.export_full_codes([fixed['id']])['codes']),{pack,new_scan})
+            with self.assertRaises(ValidationError):
+                reopened.enqueue(dict(j,id=str(uuid.uuid4())))
+
+    def test_uncertain_disaggregation_never_reposts_and_can_recover_from_live_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'queue.sqlite3'
+            store=Store(path)
+            j=job();store.enqueue(j);row=store.change(j['id'],'VERIFIED')
+            new=cis(j['setCode'][2:16],9002)
+            records=infos(j,complete=True)
+            records[new]=dict(records[j['setCode']],status='APPLIED',child=[])
+            for code in j['children']: records[code]['parent']=j['setCode']
+            def timeout(*args): raise ApiError('timeout after request was transmitted')
+            signer=FakeSigner()
+            api=SimpleNamespace(codes=lambda codes:{c:records[c] for c in codes},call=timeout)
+            with self.assertRaisesRegex(ValidationError,'Приём документа не подтверждён'):
+                Engine(store).transfer_registered_box(row,new,api,signer)
+            reopened=Store(path)
+            self.assertIn('Повторной отправки не будет',Engine(reopened).transfer_registered_box(row,None,api,signer))
+            records[j['setCode']].update(status='RETIRED',child=[])
+            for code in j['children']: records[code].pop('parent')
+            self.assertIn('Состав перенесён',Engine(reopened).transfer_registered_box(row,None,api,signer))
+            self.assertEqual(len(signer.calls),1)
+
     def test_actual_status_errors_are_all_reported(self):
         with tempfile.TemporaryDirectory() as tmp:
             store=Store(Path(tmp)/'queue.sqlite3')
@@ -85,3 +160,27 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(call.call_count,1)
                 self.assertTrue(call.call_args.args[1].startswith('/cises/info?'))
             state.worker.shutdown()
+
+    def test_relabel_box_preserves_composition_and_full_codes_and_refuses_submitted_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / 'queue.sqlite3')
+            original, other = pair()
+            box = original['setCode']
+            pack_full = original['children'][0] + '\x1d93P+/='
+            row = store.enqueue(dict(original, fullCodes=[box + '\x1d93A+/=', pack_full]))
+            store.enqueue(other)
+            for invalid in (box, other['setCode'], original['children'][0]):
+                with self.assertRaises(ValidationError):
+                    store.replace_box(row['id'], row['payloadHash'], invalid)
+                self.assertEqual(store.get(row['id'])['status'], 'WAITING_SIGNATURE')
+
+            new = cis(box[2:16], 909)
+            new_full = new + '\x1d93B+/='
+            fixed = store.replace_box(row['id'], row['payloadHash'], ']d2' + new_full)
+            self.assertEqual(fixed['setCode'], new)
+            self.assertEqual(fixed['children'], original['children'])
+            self.assertEqual(store.get(row['id'])['status'], 'CANCELLED_LOCAL')
+            self.assertEqual(store.export_full_codes([fixed['id']])['codes'], [new_full, pack_full])
+            store.change(fixed['id'], 'SUBMITTED', document_id='fixture-document')
+            with self.assertRaises(ValidationError):
+                store.replace_box(fixed['id'], fixed['payloadHash'], cis(box[2:16], 910))

@@ -54,4 +54,31 @@ class CollectedSetRemovalTests {
             CollectedSetRemoval.remove(changed, job, helperConfigured = false, absentOnPc = true)
         }
     }
+
+    @Test fun relabelKeepsPacksFullCodesAndSessionAndRejectsDuplicates() {
+        val before = queue()
+        val original = before.jobs.first()
+        val packFull = original.children.single() + "\u001d93P+/="
+        val source = original.copy(fullCodes = listOf(original.setCode + "\u001d93A+/=", packFull))
+        before.jobs[0] = source
+        val newFull = code(boxes, 15) + "\u001d93B+/="
+        for (invalid in listOf(original.setCode, before.jobs.last().setCode, code(packs, 15))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                CollectedSetRemoval.replaceBox(before, source, invalid, true, false)
+            }
+        }
+        val changed = CollectedSetRemoval.replaceBox(before, source, newFull, true, false)
+        val corrected = changed.jobs.first()
+        assertEquals(source.id, corrected.id)
+        assertEquals(source.children, corrected.children)
+        assertEquals(listOf(packFull, newFull), corrected.fullCodes)
+        assertEquals(before.sessions, changed.sessions)
+        assertEquals(2, changed.jobs.size)
+        assertEquals(changed, QueueBackup.decode(QueueBackup.encode(changed)))
+
+        before.jobs[0] = source.copy(transferStarted = true)
+        assertThrows(IllegalArgumentException::class.java) {
+            CollectedSetRemoval.replaceBox(before, before.jobs.first(), newFull, true, true)
+        }
+    }
 }
