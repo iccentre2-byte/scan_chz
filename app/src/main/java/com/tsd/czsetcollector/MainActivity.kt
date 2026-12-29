@@ -102,6 +102,10 @@ class MainActivity:AppCompatActivity() {
     private var boxScanDialog: AlertDialog? = null
     private var boxReader: ((String) -> Unit)? = null
     private var boxCameraAction: ((List<String>) -> (() -> Unit))? = null
+    private var relabelSending = false
+    private var relabelRetryAt = 0L
+    private var relabelDeliveryNote: String? = null
+    private val relabelIssues = mutableMapOf<DeferredBoxRelabel, String>()
     private var markingDialog: AlertDialog? = null
     private var markingReader: ((String) -> Unit)? = null
     private var markingTransfer = false
@@ -232,7 +236,7 @@ class MainActivity:AppCompatActivity() {
         if(raw.isNotBlank() && runCatching{Codes.normalize(raw)}.isSuccess)consumeKeyboardScan()
     }
     private val logFile:File get()=File(getExternalFilesDir(null),"tsd_cz_logs.txt")
-    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);publishCatalog();refreshCatalogReplica();mainHandler.postDelayed(this,10000)}}}
+    private val poll=object:Runnable {override fun run(){if(foreground){sync(false,false);publishCatalog();refreshCatalogReplica();sendDeferredRelabels();mainHandler.postDelayed(this,10000)}}}
     private val receiver=object:BroadcastReceiver() {
         override fun onReceive(context:Context?,intent:Intent?) {
             if(intent==null)return
@@ -329,6 +333,8 @@ class MainActivity:AppCompatActivity() {
         b.btnRemoveSetFromProfiles.setOnClickListener { openDeleteScan() }
         b.btnReplaceBox.setOnClickListener { openBoxReplacement() }
         b.btnReplaceBoxFromProfiles.setOnClickListener { openBoxReplacement() }
+        b.btnDeferredRelabels.setOnClickListener { openDeferredRelabels() }
+        b.btnDeferredRelabelsFromProfiles.setOnClickListener { openDeferredRelabels() }
         b.btnRefreshFromProfiles.setOnClickListener{sync(false,true)}
         b.btnBeginSession.setOnClickListener{attempt{
             check(!maintenance && !halted){"Сначала завершите проверку обновления"}
@@ -593,10 +599,11 @@ class MainActivity:AppCompatActivity() {
     }
     private fun showScanResult(message:String,error:Boolean=false,signal:ScanSignal?=null){scanResult=message;scanResultError=error;lastScanSignal=signal;render()}
 
-    private fun canManageBoxCodes() = !halted && !maintenance && !networkBusy && !editorOpen && !pairMode &&
+    private fun canScanBoxCodes() = !halted && !maintenance && !editorOpen && !pairMode &&
         dialogDepth == 0 && cameraDialog == null
+    private fun canManageBoxCodes() = canScanBoxCodes() && !networkBusy
     private fun canRemoveSets() = canManageBoxCodes() && snapshot.jobs.isNotEmpty()
-    private fun canReplaceBox() = canManageBoxCodes() && (snapshot.jobs.isNotEmpty() || pc.url.isNotBlank())
+    private fun deferredRelabels() = snapshot.deferredRelabels.orEmpty()
 
     private fun saveMarkingDraft(draft: MarkingDraft) {
         val stream = markingFile.startWrite()
@@ -775,7 +782,7 @@ class MainActivity:AppCompatActivity() {
     }
 
     private fun openBoxScan(title: String, message: String, accept: (List<String>) -> (() -> Unit)) {
-        if (!foreground || !canManageBoxCodes()) return
+        if (!foreground || !canScanBoxCodes()) return
         clearScanInput()
         val input = EditText(this).apply {
             hint = "Код коробки"
@@ -838,7 +845,7 @@ class MainActivity:AppCompatActivity() {
     }
 
     private fun openBoxCamera(accept: (List<String>) -> (() -> Unit)) {
-        if (!foreground || !canManageBoxCodes()) return
+        if (!foreground || !canScanBoxCodes()) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             boxCameraAction = accept
             boxCameraPermission.launch(Manifest.permission.CAMERA)
@@ -879,7 +886,7 @@ class MainActivity:AppCompatActivity() {
         require(found.isNotEmpty() || normalized.size == 1) { "Оставьте в кадре только старую этикетку коробки." }
         val next: () -> Unit = {
             when (found.size) {
-                0 -> findBoxOnPc(normalized.single())
+                0 -> readDeferredBoxCode(normalized.single())
                 1 -> readNewBoxCode(found.single())
                 else -> guardDialog().setTitle("Выберите набор")
                     .setItems(found.map(::describeForRemoval).toTypedArray()) { _, which ->
@@ -890,41 +897,26 @@ class MainActivity:AppCompatActivity() {
         next
     }
 
-    private fun findBoxOnPc(old: String, local: Job? = null) {
-        withBoxPc({ it.findRelabelSources(old) }, { sources ->
-            val matches = if (local == null) sources else sources.filter {
-                it.job.environment == local.environment && it.job.inn == local.inn
-            }
-            when (matches.size) {
-                0 -> guardDialog().setTitle("Набор не найден среди сформированных")
-                    .setMessage("Если набор уже в очереди ПК, откройте его карточку и проверьте статус. Набор, который ещё ожидает подписи, можно исправить в его карточке.")
-                    .setPositiveButton("Понятно", null).show()
-                1 -> openRegisteredReplacement(matches.single())
-                else -> guardDialog().setTitle("Выберите набор в очереди ПК")
-                    .setItems(matches.map { describeForRemoval(it.job) }.toTypedArray()) { _, index ->
-                        b.root.post { openRegisteredReplacement(matches[index]) }
-                    }.setNegativeButton("Отмена", null).show()
-            }
-        })
-    }
-
-    private fun openRegisteredReplacement(source: BoxRelabelSource) {
-        val request = source.request
-        if (request != null) {
-            guardDialog().setTitle("Замена кода коробки")
-                .setMessage("Новый код …${request.newCode.takeLast(8)}.\n\n${request.description}")
-                .setPositiveButton("Понятно", null).show()
-        } else if (source.job.status == "VERIFIED") {
-            readNewBoxCode(source.job, registered = true)
-        } else toast("Эта коробка уже расформирована в ЧЗ. Проверьте её карточку на ПК.")
-    }
-
-    private fun readNewBoxCode(job: Job, registered: Boolean = false) {
-        if (!foreground || !canReplaceBox()) return
-        if (!registered && (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true)) {
-            findBoxOnPc(job.setCode, job)
+    private fun readNewBoxCode(job: Job) {
+        if (!foreground || !canScanBoxCodes()) return
+        if (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true) {
+            readDeferredBoxCode(job.setCode, job)
             return
         }
+        if (!canManageBoxCodes()) { toast("Дождитесь завершения передачи наборов."); return }
+        scanNewLabel { raw ->
+            val code = CollectedSetRemoval.validateNewBox(snapshot, job, raw)
+            val next: () -> Unit = {
+                if (foreground && canManageBoxCodes()) guardDialog().setTitle("Подтвердить замену этикетки?")
+                    .setMessage("${describeForRemoval(job)}\nНовый код …${code.takeLast(8)}.\n\nПодтвердите, что новая этикетка нанесена на эту коробку, а прежний код закрыт.")
+                    .setNegativeButton("Отмена", null)
+                    .setPositiveButton("Заменить") { _, _ -> b.root.post { applyLocalSetChange(job, raw) } }.show()
+            }
+            next
+        }
+    }
+
+    private fun scanNewLabel(accept: (String) -> (() -> Unit)) =
         openBoxScan("Считайте новую этикетку", "Используйте свободный код того же GTIN. Пачки остаются в закрытой коробке.") { codes ->
             val candidates = codes.mapNotNull { raw ->
                 runCatching { Codes.normalize(raw) }.getOrNull()?.let { it to raw }
@@ -932,35 +924,210 @@ class MainActivity:AppCompatActivity() {
             require(candidates.size == 1) { "Оставьте в кадре только новую этикетку коробки." }
             val readings = candidates.values.single()
             val raw = readings.firstOrNull { MarkingCode.captured(it) != null } ?: readings.first()
-            val code = CollectedSetRemoval.validateNewBox(snapshot, job, raw)
+            accept(raw)
+        }
+
+    private fun readDeferredBoxCode(old: String, source: Job? = null) {
+        val existing = deferredRelabels().firstOrNull { it.oldCode == old &&
+            (source == null || it.matches(source)) }
+        if (existing != null) {
+            showDeferredRelabel(existing)
+            return
+        }
+        scanNewLabel { raw ->
+            val draft = DeferredBoxRelabel(old, MarkingCode.captured(raw) ?: Codes.normalize(raw), source?.inn, source?.environment)
+            draft.validate()
+            require(deferredRelabels().none(draft::conflicts)) { "Одна из этикеток уже есть в очереди замен." }
+            source?.let { CollectedSetRemoval.validateNewBox(snapshot, it, raw) }
             val next: () -> Unit = {
-                val action = if (registered) "После подтверждения с УКЭП помощник сначала расформирует старый набор, затем сформирует новый."
-                    else "Подтвердите, что новая этикетка нанесена на эту коробку, а прежний код закрыт."
-                if (foreground && canReplaceBox()) guardDialog().setTitle("Подтвердить замену этикетки?")
-                    .setMessage("${describeForRemoval(job)}\nНовый код …${code.takeLast(8)}.\n\n$action")
+                if (foreground && canScanBoxCodes()) guardDialog().setTitle("Сохранить заявку на замену?")
+                    .setMessage("Старый код …${old.takeLast(8)} → новый …${draft.newCode.takeLast(8)}.\n\nЗаявка останется на ТСД до подтверждения приёма помощником.")
                     .setNegativeButton("Отмена", null)
-                    .setPositiveButton(if (registered) "Передать на ПК" else "Заменить") { _, _ ->
-                        b.root.post { if (registered) sendRelabel(job, raw) else applyLocalSetChange(job, raw) }
+                    .setPositiveButton("Сохранить заявку") { _, _ ->
+                        b.root.post { queueDeferredRelabel(draft) }
                     }.show()
             }
             next
         }
     }
 
-    private fun sendRelabel(job: Job, raw: String) {
-        withBoxPc({ it.requestRelabel(job, raw) }, {
-            guardDialog().setTitle("Заявка принята на ПК")
-                .setMessage("Откройте в помощнике «Замена этикеток с ТСД» и подтвердите заявку с УКЭП. Чтобы проверить результат на ТСД, снова считайте старую этикетку в этом режиме.")
-                .setPositiveButton("Понятно", null).show()
-        }, { error ->
-            guardDialog().setTitle("Приём заявки не подтверждён").setMessage(error)
-                .setNegativeButton("Закрыть", null)
-                .setPositiveButton("Повторить") { _, _ -> b.root.post { sendRelabel(job, raw) } }.show()
+    private fun queueDeferredRelabel(draft: DeferredBoxRelabel) {
+        if (!foreground || !canScanBoxCodes()) return
+        val queue = deferredRelabels()
+        if (queue.size >= 1000) { toast("Очередь замен заполнена. Передайте сохранённые заявки на ПК."); return }
+        if (queue.any(draft::conflicts)) { toast("Одна из этикеток уже есть в очереди замен."); return }
+        if (saveDeferredRelabels(queue + draft)) {
+            toast("Заявка сохранена на ТСД. Ожидают передачи: ${queue.size + 1}.")
+            sendDeferredRelabels()
+        }
+    }
+
+    private fun saveDeferredRelabels(queue: List<DeferredBoxRelabel>): Boolean {
+        val next = snapshot.copy(deferredRelabels = queue.takeIf { it.isNotEmpty() })
+        if (!persist(next)) return false
+        snapshot = next
+        relabelIssues.keys.retainAll(queue.toSet())
+        render()
+        return true
+    }
+
+    private fun openDeferredRelabels() {
+        val queue = deferredRelabels()
+        val dialog = guardDialog().setTitle("Отложенные замены · ${queue.size}")
+            .setNegativeButton("Закрыть", null)
+            .setNeutralButton("Статус на ПК") { _, _ -> b.root.post { scanRelabelStatus() } }
+        if (queue.isEmpty()) {
+            dialog.setMessage(relabelDeliveryNote ?: "На ТСД нет заявок, ожидающих передачи.")
+        } else {
+            dialog.setItems(queue.map { draft ->
+                "…${draft.oldCode.takeLast(8)} → …${draft.newCode.takeLast(8)}\n" +
+                    (relabelIssues[draft]?.take(160) ?: "Ожидает передачи на ПК")
+            }.toTypedArray()) { _, index -> b.root.post { showDeferredRelabel(queue[index]) } }
+            dialog.setPositiveButton("Передать все") { _, _ -> b.root.post { sendDeferredRelabels(force = true) } }
+        }
+        dialog.show()
+    }
+
+    private fun showDeferredRelabel(draft: DeferredBoxRelabel) {
+        val builder = guardDialog().setTitle("Заявка на замену")
+            .setMessage("Старый код …${draft.oldCode.takeLast(8)} → новый …${draft.newCode.takeLast(8)}.\n\n" +
+                (relabelIssues[draft] ?: "Заявка сохранена на ТСД до подтверждения приёма ПК."))
+            .setNegativeButton("Закрыть", null)
+        if (!relabelSending && draft in deferredRelabels()) {
+            builder.setPositiveButton("Уточнить набор на ПК") { _, _ -> b.root.post { selectDeferredSource(draft) } }
+                .setNeutralButton("Убрать с ТСД") { _, _ -> b.root.post {
+                    guardDialog().setTitle("Убрать заявку из очереди ТСД?")
+                        .setMessage("Если помощник уже получил заявку, она останется в его очереди.")
+                        .setNegativeButton("Отмена", null)
+                        .setPositiveButton("Убрать") { _, _ -> if (!relabelSending) saveDeferredRelabels(deferredRelabels() - draft) }
+                        .show()
+                } }
+        }
+        builder.show()
+    }
+
+    private fun selectDeferredSource(draft: DeferredBoxRelabel) {
+        if (relabelSending || draft !in deferredRelabels()) return
+        if (draft.helperPin != null && !draft.helperPin.equals(pc.pin, true)) {
+            toast("Подключите помощник, которому уже передавалась заявка.")
+            return
+        }
+        withBoxPc({ it.findRelabelSources(draft.oldCode).filter { source ->
+            draft.helperPin == null || draft.matches(source.job)
+        } }, { sources ->
+            if (sources.isEmpty()) toast("Помощник ещё не подтвердил этот набор в ЧЗ.")
+            else guardDialog().setTitle("Уточните набор по ИНН и контуру")
+                .setItems(sources.map { describeForRemoval(it.job) }.toTypedArray()) { _, index ->
+                    val job = sources[index].job
+                    val revised = draft.copy(inn = job.inn, environment = job.environment)
+                    if (!relabelSending && draft in deferredRelabels() && saveDeferredRelabels(deferredRelabels().map { if (it == draft) revised else it })) {
+                        b.root.post { sendDeferredRelabels(force = true) }
+                    }
+                }.setNegativeButton("Закрыть", null).show()
         })
     }
 
+    private fun scanRelabelStatus() = openBoxScan("Статус замены на ПК", "Считайте старый код коробки.") { readings ->
+        val codes = readings.mapNotNull { runCatching { Codes.normalize(it) }.getOrNull() }.distinct()
+        require(codes.size == 1) { "Оставьте в кадре только старую этикетку коробки." }
+        val old = codes.single()
+        val next: () -> Unit = {
+            withBoxPc({ it.findRelabelSources(old) }, { sources ->
+                val statuses = sources.mapNotNull { it.request }
+                guardDialog().setTitle("Статус замены на ПК")
+                    .setMessage(statuses.joinToString("\n\n") { "Новый код …${it.newCode.takeLast(8)}.\n${it.description}" }
+                        .ifEmpty { "Помощник ещё не получил заявку на этот код." })
+                    .setPositiveButton("Закрыть", null).show()
+            })
+        }
+        next
+    }
+
+    private fun sendDeferredRelabels(force: Boolean = false) {
+        if (!foreground || halted || maintenance || relabelSending) return
+        val queue = deferredRelabels()
+        if (queue.isEmpty()) return
+        if (pc.url.isBlank()) {
+            if (force) toast("Подключите помощник ПК. Заявки сохранены на ТСД.")
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (!force && now < relabelRetryAt) return
+        relabelRetryAt = now + 30_000
+        val config = pc
+        relabelSending = true
+        scope.launch {
+            var received = 0
+            try {
+                val client = PcClient(config)
+                for (saved in queue) {
+                    if (!foreground || halted || maintenance || pc != config) break
+                    if (saved !in deferredRelabels()) continue
+                    var draft = saved
+                    if (draft.helperPin != null && !draft.helperPin.equals(config.pin, true)) {
+                        relabelIssues[draft] = "Подключите помощник, которому уже передавалась заявка."
+                        continue
+                    }
+                    val matches = try {
+                        withContext(Dispatchers.IO) { client.findRelabelSources(draft.oldCode) }.filter { draft.matches(it.job) }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        relabelIssues[draft] = error.message ?: "Помощник ПК недоступен."
+                        break
+                    }
+                    if (!foreground || halted || maintenance || pc != config) break
+                    if (matches.size != 1) {
+                        relabelIssues[draft] = if (matches.isEmpty()) "ПК ещё не подтвердил старый набор в ЧЗ."
+                            else "Найдено несколько наборов. Уточните ИНН и контур в карточке заявки."
+                        continue
+                    }
+                    val source = matches.single()
+                    val prior = source.request
+                    if (prior != null && prior.newCode != draft.newCode) {
+                        relabelIssues[draft] = "Для этой коробки на ПК уже есть заявка с другой этикеткой."
+                        continue
+                    }
+                    if (prior == null) {
+                        if (source.job.status != "VERIFIED") {
+                            relabelIssues[draft] = "Старый набор уже расформирован. Проверьте его карточку на ПК."
+                            continue
+                        }
+                        val bound = draft.copy(inn = source.job.inn, environment = source.job.environment, helperPin = config.pin)
+                        if (bound != draft && !saveDeferredRelabels(deferredRelabels().map { if (it == draft) bound else it })) break
+                        draft = bound
+                        try {
+                            withContext(Dispatchers.IO) { client.requestRelabel(source.job, draft.newScan) }
+                        } catch (error: CancellationException) {
+                            throw error
+                        } catch (error: Exception) {
+                            relabelIssues[draft] = error.message ?: "ПК не подтвердил приём заявки."
+                            if ((error.cause as? PcHttpException)?.code == 400) continue
+                            break
+                        }
+                    }
+                    if (halted || maintenance || !saveDeferredRelabels(deferredRelabels() - draft)) break
+                    received++
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                queue.firstOrNull { it in deferredRelabels() }?.let {
+                    relabelIssues[it] = error.message ?: "Не удалось подключить помощник ПК."
+                }
+            } finally {
+                relabelSending = false
+                relabelRetryAt = SystemClock.elapsedRealtime() + 30_000
+                if (received > 0) relabelDeliveryNote = "ПК подтвердил приём заявок: $received. Подпишите их в помощнике."
+                render()
+                if (force && foreground) toast("ПК принял: $received. Осталось на ТСД: ${deferredRelabels().size}.")
+            }
+        }
+    }
+
     private fun <T> withBoxPc(read: (PcClient) -> T, ready: (T) -> Unit, failed: (String) -> Unit = { toast(it) }) {
-        if (!foreground || !canManageBoxCodes()) return
+        if (!foreground || !canScanBoxCodes()) return
+        if (networkBusy) { toast("Отправка или проверка уже выполняется. Повторите через несколько секунд."); return }
         val config = pc
         if (config.url.isBlank()) { toast("Подключите помощник ПК для замены сформированного набора."); return }
         networkBusy = true
@@ -1685,8 +1852,13 @@ class MainActivity:AppCompatActivity() {
         b.btnViewQueue.isEnabled=!editorOpen&&!halted
         b.btnRemoveSet.isEnabled=canRemoveSets()
         b.btnRemoveSetFromProfiles.isEnabled=canRemoveSets()
-        b.btnReplaceBox.isEnabled=canReplaceBox()
-        b.btnReplaceBoxFromProfiles.isEnabled=canReplaceBox()
+        b.btnReplaceBox.isEnabled=canScanBoxCodes()
+        b.btnReplaceBoxFromProfiles.isEnabled=canScanBoxCodes()
+        val relabelTitle = "Отложенные замены · ${deferredRelabels().size}"
+        b.btnDeferredRelabels.text = relabelTitle
+        b.btnDeferredRelabelsFromProfiles.text = relabelTitle
+        b.btnDeferredRelabels.isEnabled = canScanBoxCodes()
+        b.btnDeferredRelabelsFromProfiles.isEnabled = canScanBoxCodes()
         b.btnRefreshFromProfiles.isEnabled=!editorOpen&&!halted&&!maintenance&&!networkBusy
         val updateAvailable = !editorOpen && !halted && !maintenance && !networkBusy && !updateBusy
         b.btnCheckUpdate.isEnabled = updateAvailable

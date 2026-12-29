@@ -15,7 +15,7 @@ object SessionAccounting {
     fun belongs(snapshot:Snapshot,job:Job,sessionId:String):Boolean =
         (snapshot.sessions?.jobSessions?.get(job.id) ?: LEGACY)==sessionId
     fun ready(snapshot:Snapshot):Boolean=active(snapshot)!=null || snapshot.sessions==null && snapshot.current!=null
-    fun emptyForImport(snapshot:Snapshot):Boolean=snapshot.current==null && snapshot.jobs.isEmpty() &&
+    fun emptyForImport(snapshot:Snapshot):Boolean=snapshot.current==null && snapshot.jobs.isEmpty() && snapshot.deferredRelabels.isNullOrEmpty() &&
         (snapshot.sessions==null || snapshot.sessions.entries.isEmpty() && snapshot.sessions.jobSessions.isEmpty() && snapshot.sessions.activeSessionId==null)
 
     fun awaitingFirstBox(before: Snapshot): Boolean {

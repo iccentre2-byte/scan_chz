@@ -38,4 +38,18 @@ class QueueBackupTests {
         payload["jobs"].asJsonArray[0].asJsonObject.addProperty("pcKey", "secret")
         try { QueueBackup.decode(BackupJson.wrap(QueueBackup.FORMAT, payload.toString())); fail("Expected schema refusal") } catch (_: IllegalArgumentException) { }
     }
+
+    @Test fun deferredReplacementsSurviveBackupWithOriginalLabelsAndWithoutJobs() {
+        val first = DeferredBoxRelabel(job("SETCODE000001").setCode, job("SETCODE000002").setCode + "\u001d93ABCD")
+        val second = DeferredBoxRelabel(job("SETCODE000003").setCode, job("SETCODE000004").setCode, "7707083893", "sandbox", "a".repeat(64))
+        val queue = Snapshot(deferredRelabels = listOf(first, second))
+        val restored = QueueBackup.prepareImport(Snapshot(), QueueBackup.encode(queue))
+        assertEquals(queue, restored)
+        assertFalse(SessionAccounting.emptyForImport(restored))
+        assertEquals(setOf(first.newCode), CollectionScan.reservedCodes(restored, "production"))
+        assertEquals(setOf(first.newCode, second.newCode), CollectionScan.reservedCodes(restored, "sandbox"))
+
+        val invalid = queue.copy(deferredRelabels = listOf(first.copy(newScan = first.oldCode)))
+        assertThrows(IllegalArgumentException::class.java) { QueueBackup.encode(invalid) }
+    }
 }

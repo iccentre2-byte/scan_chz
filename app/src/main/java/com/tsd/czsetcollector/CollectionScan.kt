@@ -32,6 +32,9 @@ object CollectionScan {
     }
 
     fun reservedCodes(before: Snapshot, environment: String): Set<String> = buildSet {
+        for (request in before.deferredRelabels.orEmpty()) {
+            if (request.reserves(environment)) add(request.newCode)
+        }
         for (job in before.jobs) {
             if (!job.reservesCodes(environment)) continue
             add(job.setCode)
@@ -86,6 +89,9 @@ object CollectionScan {
     ): CollectionResult? {
         val current=before.current
         require(current==null || WorkSession.matches(profile,current)){"Состав незавершённого набора не соответствует рабочему профилю"}
+        if (before.deferredRelabels.orEmpty().any { it.reserves(profile.environment) && code == it.newCode }) {
+            return CollectionResult(before, ScanSignal.DUPLICATE, "Этот код коробки уже указан в отложенной замене.")
+        }
         val duplicate=when {
             used?.setCode==code -> "Дубль: этот набор уже собран. Повторно не добавлен."
             used!=null -> "Дубль: эта пачка уже в собранном наборе. Повторно не добавлена."
