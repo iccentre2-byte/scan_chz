@@ -86,6 +86,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(True,'/api/submit',{'confirmed':True})[0],404)
         self.assertEqual(self.request(True,'/api/certificates',{})[0],404)
         self.assertEqual(self.request(True,'/api/login-check',{'confirmed':True})[0],404)
+        self.assertEqual(self.request(True,'/api/transfer-box',{'confirmed':True})[0],404)
     def test_admin_requires_secret(self):
         self.assertEqual(self.request(False,'/api/state',auth=False)[0],401)
     def test_catalog_is_shared_only_by_authenticated_clients(self):
@@ -109,6 +110,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(self.request(False,'/api/submit',{'confirmed':False})[0],400)
         with patch('server.WindowsSigner') as signer,patch('server.TrueApi') as api:
             self.assertEqual(self.request(False,'/api/login-check',{'confirmed':False})[0],400)
+            self.assertEqual(self.request(False,'/api/transfer-box',{'confirmed':False})[0],400)
             signer.assert_not_called();api.assert_not_called()
     def test_cached_state_explains_missing_session_without_authenticating(self):
         self.state.store.enqueue(job())

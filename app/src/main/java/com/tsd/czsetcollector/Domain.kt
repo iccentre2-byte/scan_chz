@@ -103,5 +103,6 @@ object Labels {
         "WAITING_SIGNATURE" to "На ПК: ожидает подписи", "SUBMITTING" to "ПК отправляет в ЧЗ",
         "SUBMITTED" to "Передан в ЧЗ — результат ещё не проверен", "PROCESSING" to "Последняя проверка: ЧЗ обрабатывает", "VERIFIED" to "Сформирован: состав проверен",
         "REJECTED" to "Отклонён ЧЗ", "UNKNOWN" to "Результат неизвестен — НЕ повторять",
-        "BLOCKED" to "ПК: требуется исправление", "CANCELLED_LOCAL" to "Отменён на ПК до отправки", "CHECK_REQUIRED" to "Требуется проверка ЧЗ")[s]?:s
+        "BLOCKED" to "ПК: требуется исправление", "CANCELLED_LOCAL" to "Отменён на ПК до отправки", "CHECK_REQUIRED" to "Требуется проверка ЧЗ",
+        "DISAGGREGATED" to "Расформирован в ЧЗ")[s]?:s
 }

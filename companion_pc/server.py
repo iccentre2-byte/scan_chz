@@ -87,8 +87,17 @@ class State:
             result['pairing']='CZPAIR1:'+base64.urlsafe_b64encode(dumps(pair).encode()).decode().rstrip('=')
         return result
     def schedule(self, action, payload):
-        if action not in {'submit','refresh','login-check','preflight','code-check'}: raise ValidationError('Неизвестная операция')
+        if action not in {'submit','refresh','login-check','preflight','code-check','transfer-box'}: raise ValidationError('Неизвестная операция')
         if payload.get('confirmed') is not True: raise ValidationError('Нужно явное подтверждение на ПК')
+        if action=='transfer-box':
+            job=self.store.get(str(uuid.UUID(payload.get('id',''))))
+            if job['status']!='VERIFIED' or not hmac.compare_digest(job['payloadHash'],str(payload.get('hash',''))):
+                raise ValidationError('Набор изменился. Обновите список')
+            new=payload.get('new')
+            if new or not self.store.box_transfer(job['id']):
+                if not isinstance(new,str) or len(new)>256: raise ValidationError('Считайте новую этикетку')
+                normalize_code(new)
+            return self.enqueue_operation(action,[job],payload)
         if action=='code-check':
             group=payload.get('group')
             if not isinstance(group,dict) or set(group)!={'inn','environment','pg'} or not valid_inn(group['inn']) or group['environment'] not in HOSTS or group['pg']!='grocery':
@@ -129,7 +138,8 @@ class State:
                                     'stage':'login','startedAt':time.time()}
             if action=='submit':
                 self.operations[ident]['_jobIds']=tuple(job['id'] for job in snapshot)
-        try:self.worker.submit(self._run,ident,action,snapshot,signer,payload.get('codes'))
+        data=payload.get('new') if action=='transfer-box' else payload.get('codes')
+        try:self.worker.submit(self._run,ident,action,snapshot,signer,data)
         except Exception:
             with self.op_lock:self.operations[ident].update(state='ERROR',error='Не удалось запустить операцию. Откройте помощник заново.')
             raise
@@ -191,7 +201,10 @@ class State:
                     return
                 ids=[j['id'] for j in jobs]
                 with self.op_lock:op['stage']='submit' if action=='submit' else 'check'
-                if action=='preflight':
+                if action=='transfer-box':
+                    result=self.engine.transfer_registered_box(first,codes,api,signer)
+                    with self.op_lock:op.update(done=1,result=result)
+                elif action=='preflight':
                     failed=self.engine.check_unsent(ids,api)
                     with self.op_lock:op.update(done=len(ids),failed=len(failed),passed=len(ids)-len(failed))
                 elif action=='submit':
@@ -254,7 +267,9 @@ class State:
                 lastAttempt=record.get('lastAttempt'),lastSuccess=record.get('lastSuccess'),error=record.get('error','')))
         return result
     def public_jobs(self):
-        return [dict(j,statusRu=STATUS_RU.get(j['status'],j['status'])) for j in self.store.all(include_problem_codes=True)]
+        transfers=self.store.pending_box_transfers()
+        return [dict(j,statusRu=STATUS_RU.get(j['status'],j['status']),boxTransfer=transfers.get(j['id']))
+                for j in self.store.all(include_problem_codes=True)]
     def public_operations(self,jobs=None):
         with self.op_lock: operations={k:dict(v) for k,v in self.operations.items()}
         by_id={j['id']:j for j in (self.store.all() if jobs is None else jobs)}
@@ -262,7 +277,7 @@ class State:
             ids=op.pop('_jobIds',())
             if 'documentId' in op:
                 statuses=[by_id.get(ident,{}).get('status') for ident in ids]
-                op['verified']=statuses.count('VERIFIED')
+                op['verified']=statuses.count('VERIFIED')+statuses.count('DISAGGREGATED')
                 op['rejected']=statuses.count('REJECTED')
                 op['pending']=op['total']-op['verified']-op['rejected']
         return operations
@@ -398,7 +413,7 @@ class Handler(BaseHTTPRequestHandler):
             self.response(200,stream.getvalue(),'image/svg+xml'); return
         if path=='/api/certificates' and method=='POST':
             self.read_json(); self.response(200,{'certificates':certificates()}); return
-        if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check') and method=='POST':
+        if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check','/api/transfer-box') and method=='POST':
             self.response(202,self.state.schedule(path.split('/')[-1],self.read_json())); return
         if path in ('/api/replace-child','/api/replace-box') and method=='POST':
             body=self.read_json()

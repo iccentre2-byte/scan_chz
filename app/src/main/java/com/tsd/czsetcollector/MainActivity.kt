@@ -887,9 +887,13 @@ class MainActivity:AppCompatActivity() {
     private fun readNewBoxCode(job: Job) {
         if (!foreground || !canRemoveSets()) return
         if (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true) {
-            val hint = if (job.documentId != null || job.status in setOf("SUBMITTING", "SUBMITTED", "PROCESSING", "VERIFIED", "UNKNOWN", "CHECK_REQUIRED"))
-                "Сначала проверьте статус документа в Честном Знаке. Для уже сформированного набора требуется официальное расформирование."
-            else "Проверьте исходный набор в помощнике ПК. Если отправка в ЧЗ ещё не началась, замените код в его карточке."
+            val hint = when {
+                job.status == "DISAGGREGATED" -> "Этот код уже расформирован. Найдите код новой коробки в помощнике ПК."
+                job.status == "VERIFIED" -> "Откройте карточку набора в разделе «Обработанные» помощника ПК и нажмите «Заменить код коробки». Состав будет перенесён после подтверждения расформирования в ЧЗ."
+                job.documentId != null || job.status in setOf("SUBMITTING", "SUBMITTED", "PROCESSING", "UNKNOWN", "CHECK_REQUIRED") ->
+                    "Сначала проверьте в помощнике ПК результат отправки документа в Честный Знак."
+                else -> "Проверьте исходный набор в помощнике ПК. Если отправка в ЧЗ ещё не началась, замените код в его карточке."
+            }
             guardDialog().setTitle("Проверьте статус перед заменой").setMessage(hint)
                 .setPositiveButton("Понятно", null).show()
             return
@@ -1199,7 +1203,7 @@ class MainActivity:AppCompatActivity() {
             WorkSession.matches(checkNotNull(profile),it) && ((!it.uploaded && it.status=="LOCAL_READY") ||
                 (it.uploaded && !it.fullCodes.isNullOrEmpty() && it.fullCodesOnPc!=true))
         }.sortedBy { it.uploaded } else emptyList()
-        val toRead=if(upload) emptyList() else statusReads.batch(snapshot.jobs)
+        val toRead=if(upload) emptyList() else statusReads.batch(snapshot.jobs,includeVerified=notify)
         if(toUpload.isEmpty()&&toRead.isEmpty()){
             if (upload) {
                 val waitingElsewhere=snapshot.jobs.count { !it.uploaded && it.status=="LOCAL_READY" }

@@ -15,7 +15,7 @@ const VIEW_HINTS={waiting:'Выберите наборы одного ИНН, к
 const cards=new Map();
 const groupKey=j=>JSON.stringify([j.inn,j.environment,j.pg||'grocery']);
 const groupLabel=j=>`ИНН ${j.inn} · ${j.environment==='production'?'PRODUCTION':'SANDBOX'} · ${j.pg||'grocery'}`;
-const jobView=j=>j.status==='WAITING_SIGNATURE'?'waiting':j.status==='VERIFIED'?'processed':['SUBMITTING','SUBMITTED','PROCESSING','CHECK_REQUIRED'].includes(j.status)?'processing':'problems';
+const jobView=j=>j.status==='WAITING_SIGNATURE'?'waiting':['VERIFIED','DISAGGREGATED'].includes(j.status)?'processed':['SUBMITTING','SUBMITTED','PROCESSING','CHECK_REQUIRED'].includes(j.status)?'processing':'problems';
 const selectable=j=>(SIGNABLE.has(j.status)&&!j.documentId)||CHECKABLE.has(j.status);
 const visibleJobs=()=>jobs.filter(j=>jobView(j)===view&&(!$('groupFilter').value||groupKey(j)===$('groupFilter').value));
 const selectedJobs=()=>jobs.filter(j=>chosen.has(j.id));
@@ -87,6 +87,7 @@ function operationText(operation){
  const allVerified=hasCounts&&o.total>0&&o.verified===o.total&&o.pending===0;
  const counts=hasCounts?`Состав подтверждён: ${o.verified}/${o.total} · ожидают проверки: ${o.pending}${o.rejected?' · отклонены: '+o.rejected:''}`:'';
  if(o.action==='code-check')return '';
+ if(o.action==='transfer-box')return ['Замена кода коробки: '+(states[o.state]||o.state),active?stages[o.stage]:'',o.result||o.error||''].filter(Boolean).join(' · ');
  if(o.action==='preflight')return ['Предварительная проверка: '+(states[o.state]||o.state),o.passed!==undefined?'Готовы: '+o.passed+' · проблемные: '+o.failed:'',o.error||''].filter(Boolean).join(' · ');
  if(o.action==='submit'){
   const issue=o.verificationError||o.error||'';
@@ -211,17 +212,32 @@ function updateCard(j){
   const relabel=document.createElement('details');relabel.append(text('summary','Заменить код коробки'));
   const newBox=document.createElement('input');newBox.placeholder='Считайте новую этикетку коробки';
   newBox.setAttribute('aria-label','Новый код коробки');
+  const relabelHint=text('p','');
   const relabelButton=text('button','Подтвердить замену');relabelButton.type='button';
-  relabel.append(newBox,relabelButton);card.append(relabel);
+  relabel.append(newBox,relabelHint,relabelButton);card.append(relabel);
   relabelButton.onclick=run(async()=>{
    if(working||busy)throw Error('Дождитесь завершения операции');
    const current=jobs.find(x=>x.id===j.id);
-   if(!current||!SIGNABLE.has(current.status)||current.documentId)throw Error('Набор больше не доступен для замены до отправки.');
+   if(!current)throw Error('Набор больше не доступен для замены.');
+   if(current.status==='VERIFIED'){
+    const thumb=$('certificates').value;
+    if(!thumb)throw Error('Выберите сертификат УКЭП.');
+    if(!current.boxTransfer){
+     if(!newBox.value.trim())throw Error('Считайте новый Data Matrix коробки.');
+     if(!confirm(`Расформировать ${current.setCode} в Честном Знаке?\nИНН ${current.inn} · ${current.environment}\nНовая этикетка останется привязана к этому составу. После подтверждения ЧЗ заново подпишите формирование набора.`))return;
+    }else if(newBox.value.trim()&&newBox.value!==current.boxTransfer.newCode){
+     if(!confirm('Использовать эту новую этикетку после подтверждения расформирования?'))return;
+    }
+    busy=true;updateActions();
+    try{await api('/api/transfer-box',{confirmed:true,id:current.id,hash:current.payloadHash,new:newBox.value||null,thumbprint:thumb});working=true;message('Операция запущена. При запросе введите PIN в окне КриптоПро.');await refresh();}finally{busy=false;updateActions();}
+    return;
+   }
+   if(!SIGNABLE.has(current.status)||current.documentId)throw Error('Набор больше не доступен для замены до отправки.');
    if(!newBox.value.trim())throw Error('Считайте новый Data Matrix коробки.');
    if(!confirm('Новая этикетка нанесена на эту коробку, а прежний код закрыт? Пачки останутся в составе исправленного набора.'))return;
    busy=true;updateActions();try{await api('/api/replace-box',{confirmed:true,id:current.id,hash:current.payloadHash,new:newBox.value});await refresh();message('Код коробки заменён. Исправленный набор находится во вкладке «Ожидают подписи».');}finally{busy=false;updateActions();}
   });
-  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,replaceBox,oldInput,replaceButton,relabel,payloadHash:null};cards.set(j.id,c);
+  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,replaceBox,oldInput,replaceButton,relabel,newBox,relabelHint,relabelButton,payloadHash:null,transferCode:null};cards.set(j.id,c);
   cb.onchange=()=>{const current=jobs.find(x=>x.id===j.id);if(current)changeSelection(current,cb.checked);};
  }
  c.cb.hidden=!selectable(j);c.cb.setAttribute('aria-label','Выбрать набор '+j.setCode);
@@ -230,7 +246,11 @@ function updateCard(j){
  if(Number.isInteger(j.fullCodeCount))c.meta.textContent+=` · полные коды ${j.fullCodeCount}/${j.children.length+1}`;
  c.status.textContent=j.statusRu;c.status.className='status'+(j.status==='VERIFIED'?' success':['UNKNOWN','REJECTED','BLOCKED'].includes(j.status)?' error':'');
  c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId;
- c.relabel.hidden=!SIGNABLE.has(j.status)||!!j.documentId;
+ c.relabel.hidden=j.status!=='VERIFIED'&&(!SIGNABLE.has(j.status)||!!j.documentId);
+ if(j.boxTransfer&&c.transferCode!==j.boxTransfer.newCode){c.transferCode=j.boxTransfer.newCode;c.newBox.value=c.transferCode;}
+ c.relabelButton.textContent=j.boxTransfer?'Проверить расформирование':j.status==='VERIFIED'?'Подписать расформирование':'Подтвердить замену';
+ c.relabelHint.textContent=j.boxTransfer?(j.boxTransfer.documentId?`Документ расформирования ${j.boxTransfer.documentId}`:'Ожидается подтверждение результата в ЧЗ.'):
+  j.status==='VERIFIED'?'Выберите УКЭП. После расформирования помощник проверит состав и подготовит новый набор к подписи.':'';
  const count=j.documentId?jobs.filter(x=>x.documentId===j.documentId&&groupKey(x)===groupKey(j)).length:0;
  c.documentLine.hidden=!j.documentId;c.documentLine.textContent=j.documentId?`Документ ЧЗ: ${j.documentId}${count>1?` · общий для ${count} наборов`:''}`:'';
  if(c.payloadHash!==j.payloadHash){

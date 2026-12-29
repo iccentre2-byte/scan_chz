@@ -12,13 +12,14 @@ internal class StatusReadRotation(private val limit:Int=100) {
     init {require(limit>0)}
     private var lastAttemptedId:String?=null
 
-    fun batch(jobs:List<Job>):List<Job> {
+    fun batch(jobs:List<Job>,includeVerified:Boolean=false):List<Job> {
         if(jobs.isEmpty())return emptyList()
         val start=(jobs.indexOfFirst{it.id==lastAttemptedId}+1)%jobs.size
         val result=mutableListOf<Job>()
         for(offset in jobs.indices) {
             val job=jobs[(start+offset)%jobs.size]
-            if(job.uploaded && job.status!="VERIFIED" && job.status!="CANCELLED_LOCAL")result.add(job)
+            if(job.uploaded && (includeVerified || job.status!="VERIFIED") &&
+                job.status!="CANCELLED_LOCAL" && job.status!="DISAGGREGATED")result.add(job)
             if(result.size==limit)break
         }
         return result
@@ -57,7 +58,7 @@ internal class StatusReadRotation(private val limit:Int=100) {
 /** Validate against the latest queue, save a replacement, then publish it. Failed writes leave memory unchanged. */
 internal object PcReplyCommit {
     private val states=setOf("WAITING_SIGNATURE","SUBMITTING","SUBMITTED","PROCESSING","VERIFIED","REJECTED",
-        "UNKNOWN","BLOCKED","CHECK_REQUIRED","CANCELLED_LOCAL")
+        "UNKNOWN","BLOCKED","CHECK_REQUIRED","CANCELLED_LOCAL","DISAGGREGATED")
 
     fun apply(snapshot:Snapshot,requested:Job,reply:Job,save:(Snapshot)->Boolean):Snapshot? {
         val at=snapshot.jobs.indexOfFirst{it.id==requested.id}

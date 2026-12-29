@@ -22,7 +22,7 @@ class PcClient internal constructor(private val config: PcConfig, private val tr
 
     companion object {
         private val pcStates = setOf("WAITING_SIGNATURE", "SUBMITTING", "SUBMITTED", "PROCESSING", "VERIFIED",
-            "REJECTED", "UNKNOWN", "BLOCKED", "CHECK_REQUIRED", "CANCELLED_LOCAL")
+            "REJECTED", "UNKNOWN", "BLOCKED", "CHECK_REQUIRED", "CANCELLED_LOCAL", "DISAGGREGATED")
         fun validate(c:PcConfig) {
             val u=URI(c.url)
             require(u.scheme=="https" && u.userInfo==null && u.query==null && u.fragment==null &&
