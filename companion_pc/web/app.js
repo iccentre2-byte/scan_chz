@@ -208,7 +208,20 @@ function updateCard(j){
    if(!confirm('Вы физически заменили пачку в наборе '+current.setCode+'? Старое задание будет отменено, новое сохранено. Документ в ЧЗ не отправляется.'))return;
    busy=true;updateActions();try{await api('/api/replace-child',{confirmed:true,id:current.id,hash:current.payloadHash,old:oldInput.value,new:newInput.value});await refresh();message('Замена сохранена. Проверьте новое задание на вкладке «Ожидают подписи»; обновите ТСД.');}finally{busy=false;updateActions();}
   });
-  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,replaceBox,oldInput,replaceButton,payloadHash:null};cards.set(j.id,c);
+  const relabel=document.createElement('details');relabel.append(text('summary','Заменить код коробки'));
+  const newBox=document.createElement('input');newBox.placeholder='Считайте новую этикетку коробки';
+  newBox.setAttribute('aria-label','Новый код коробки');
+  const relabelButton=text('button','Подтвердить замену');relabelButton.type='button';
+  relabel.append(newBox,relabelButton);card.append(relabel);
+  relabelButton.onclick=run(async()=>{
+   if(working||busy)throw Error('Дождитесь завершения операции');
+   const current=jobs.find(x=>x.id===j.id);
+   if(!current||!SIGNABLE.has(current.status)||current.documentId)throw Error('Набор больше не доступен для замены до отправки.');
+   if(!newBox.value.trim())throw Error('Считайте новый Data Matrix коробки.');
+   if(!confirm('Новая этикетка нанесена на эту коробку, а прежний код закрыт? Пачки останутся в составе исправленного набора.'))return;
+   busy=true;updateActions();try{await api('/api/replace-box',{confirmed:true,id:current.id,hash:current.payloadHash,new:newBox.value});await refresh();message('Код коробки заменён. Исправленный набор находится во вкладке «Ожидают подписи».');}finally{busy=false;updateActions();}
+  });
+  c={card,cb,title,meta,status,detail,documentLine,expected,product,details,replaceBox,oldInput,replaceButton,relabel,payloadHash:null};cards.set(j.id,c);
   cb.onchange=()=>{const current=jobs.find(x=>x.id===j.id);if(current)changeSelection(current,cb.checked);};
  }
  c.cb.hidden=!selectable(j);c.cb.setAttribute('aria-label','Выбрать набор '+j.setCode);
@@ -217,6 +230,7 @@ function updateCard(j){
  if(Number.isInteger(j.fullCodeCount))c.meta.textContent+=` · полные коды ${j.fullCodeCount}/${j.children.length+1}`;
  c.status.textContent=j.statusRu;c.status.className='status'+(j.status==='VERIFIED'?' success':['UNKNOWN','REJECTED','BLOCKED'].includes(j.status)?' error':'');
  c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId;
+ c.relabel.hidden=!SIGNABLE.has(j.status)||!!j.documentId;
  const count=j.documentId?jobs.filter(x=>x.documentId===j.documentId&&groupKey(x)===groupKey(j)).length:0;
  c.documentLine.hidden=!j.documentId;c.documentLine.textContent=j.documentId?`Документ ЧЗ: ${j.documentId}${count>1?` · общий для ${count} наборов`:''}`:'';
  if(c.payloadHash!==j.payloadHash){

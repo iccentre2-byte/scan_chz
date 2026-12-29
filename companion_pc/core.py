@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 from urllib import request, error, parse
 
-VERSION = '1.3.11'
+VERSION = '1.3.12'
 HOSTS = {'production': 'https://markirovka.crpt.ru',
          'sandbox': 'https://markirovka.sandbox.crptech.ru'}
 MAX_BYTES = 2_000_000
@@ -327,24 +327,37 @@ class Store:
             c.execute('INSERT INTO events(job_id,time,state,detail) VALUES(?,?,?,?)',(ident,time.time(),'CANCELLED_LOCAL','Локальная отмена до отправки'))
         return self.get(ident)
     def replace_child(self, ident, expected_hash, old, new):
+        return self._replace_code(ident, expected_hash, new, old_child=normalize_code(old))
+
+    def replace_box(self, ident, expected_hash, new):
+        return self._replace_code(ident, expected_hash, new)
+
+    def _replace_code(self, ident, expected_hash, new, *, old_child=None):
         """Local correction: retain old UUID as cancelled; create a new job atomically."""
         scanned=new.strip(' \r\n\t') if isinstance(new,str) else ''
         if scanned.startswith((']d2',']Q3',']C1',']e0')): scanned=scanned[3:]
-        old,new=normalize_code(old),normalize_code(new)
-        if old==new: raise ValidationError('Новый код совпадает со старым')
+        new=normalize_code(new)
+        replacing_box=old_child is None
+        allowed={'WAITING_SIGNATURE','BLOCKED'} if replacing_box else {'BLOCKED'}
         with self.lock,self.connect() as c:
             c.execute('BEGIN IMMEDIATE')
             row=c.execute('SELECT * FROM jobs WHERE id=?',(ident,)).fetchone()
-            if not row or row['digest']!=expected_hash or row['state']!='BLOCKED' or row['document_id']:
-                raise ValidationError('Заменять можно только вложение заблокированного неотправленного набора')
+            if not row or row['digest']!=expected_hash or row['state'] not in allowed or row['document_id']:
+                raise ValidationError('Набор изменился или больше недоступен для замены до отправки')
             j=json.loads(row['payload'])
-            if old not in j['children']: raise ValidationError('Старый КИЗ отсутствует в составе')
-            j['children']=[new if code==old else code for code in j['children']]
+            old=j['setCode'] if replacing_box else old_child
+            if old==new: raise ValidationError('Новый код совпадает со старым')
+            if replacing_box:
+                j['setCode']=new
+            else:
+                if old not in j['children']: raise ValidationError('Старый КИЗ отсутствует в составе')
+                j['children']=[new if code==old else code for code in j['children']]
             j['id']=str(uuid.uuid4());j=validate_job(j)
             other=c.execute('SELECT job_id FROM reservations WHERE environment=? AND code=?',(j['environment'],new)).fetchone()
             if other: raise ValidationError('Новый КИЗ уже зарезервирован другим заданием: '+other[0])
             now=time.time()
-            detail='Локальная замена КИЗ: '+old+' → '+new+'; новое задание '+j['id']
+            label='кода коробки' if replacing_box else 'КИЗ'
+            detail=f'Локальная замена {label}. {old} → {new}. Новое задание {j["id"]}'
             c.execute("UPDATE jobs SET state='CANCELLED_LOCAL',detail=?,updated=? WHERE id=?",(detail,now,ident))
             c.execute('DELETE FROM reservations WHERE job_id=?',(ident,))
             payload=dumps(j); digest=hashlib.sha256(payload.encode()).hexdigest()

@@ -400,14 +400,19 @@ class Handler(BaseHTTPRequestHandler):
             self.read_json(); self.response(200,{'certificates':certificates()}); return
         if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check') and method=='POST':
             self.response(202,self.state.schedule(path.split('/')[-1],self.read_json())); return
-        if path=='/api/replace-child' and method=='POST':
+        if path in ('/api/replace-child','/api/replace-box') and method=='POST':
             body=self.read_json()
-            if body.get('confirmed') is not True: raise ValidationError('Нужно подтверждение физической замены пачки')
+            if body.get('confirmed') is not True: raise ValidationError('Нужно подтвердить замену')
+            ident=str(uuid.UUID(body['id']))
             with self.state.op_lock:
                 if any(x['state'] in ('QUEUED','RUNNING') for x in self.state.operations.values()):
                     raise ValidationError('Дождитесь завершения операции')
                 if not self.state.api_lock.acquire(blocking=False): raise ValidationError('Идёт автопроверка. Повторите замену после её завершения.')
-                try:result=self.state.store.replace_child(str(uuid.UUID(body['id'])),body['hash'],body['old'],body['new'])
+                try:
+                    if path=='/api/replace-box':
+                        result=self.state.store.replace_box(ident,body['hash'],body['new'])
+                    else:
+                        result=self.state.store.replace_child(ident,body['hash'],body['old'],body['new'])
                 finally:self.state.api_lock.release()
             self.response(200,{'job':result});return
         if path=='/api/cancel' and method=='POST':

@@ -85,3 +85,27 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(call.call_count,1)
                 self.assertTrue(call.call_args.args[1].startswith('/cises/info?'))
             state.worker.shutdown()
+
+    def test_relabel_box_preserves_composition_and_full_codes_and_refuses_submitted_set(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / 'queue.sqlite3')
+            original, other = pair()
+            box = original['setCode']
+            pack_full = original['children'][0] + '\x1d93P+/='
+            row = store.enqueue(dict(original, fullCodes=[box + '\x1d93A+/=', pack_full]))
+            store.enqueue(other)
+            for invalid in (box, other['setCode'], original['children'][0]):
+                with self.assertRaises(ValidationError):
+                    store.replace_box(row['id'], row['payloadHash'], invalid)
+                self.assertEqual(store.get(row['id'])['status'], 'WAITING_SIGNATURE')
+
+            new = cis(box[2:16], 909)
+            new_full = new + '\x1d93B+/='
+            fixed = store.replace_box(row['id'], row['payloadHash'], ']d2' + new_full)
+            self.assertEqual(fixed['setCode'], new)
+            self.assertEqual(fixed['children'], original['children'])
+            self.assertEqual(store.get(row['id'])['status'], 'CANCELLED_LOCAL')
+            self.assertEqual(store.export_full_codes([fixed['id']])['codes'], [new_full, pack_full])
+            store.change(fixed['id'], 'SUBMITTED', document_id='fixture-document')
+            with self.assertRaises(ValidationError):
+                store.replace_box(fixed['id'], fixed['payloadHash'], cis(box[2:16], 910))

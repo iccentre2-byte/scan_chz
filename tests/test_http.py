@@ -45,6 +45,17 @@ class HttpTests(unittest.TestCase):
             signer.assert_not_called();api.assert_not_called()
     def test_unauthorized_inbox(self):
         self.assertEqual(self.request(True,'/v1/jobs',job(),False)[0],401);self.assertEqual(self.state.store.all(),[])
+    def test_box_relabel_requires_local_operator_confirmation(self):
+        original=job()
+        row=self.state.store.enqueue(original)
+        new=original['setCode'][:18]+'0000000000999'
+        request={'id':row['id'],'hash':row['payloadHash'],'new':new,'confirmed':True}
+        self.assertEqual(self.request(True,'/api/replace-box',request)[0],404)
+        self.assertEqual(self.request(False,'/api/replace-box',dict(request,confirmed=False))[0],400)
+        status,response=self.request(False,'/api/replace-box',request)
+        self.assertEqual(status,200)
+        self.assertEqual(json.loads(response)['job']['children'],original['children'])
+        self.assertEqual(self.state.store.get(row['id'])['status'],'CANCELLED_LOCAL')
     def test_full_codes_upload_export_and_retry_do_not_change_the_set_document(self):
         j=job()
         first=j['children'][0]
