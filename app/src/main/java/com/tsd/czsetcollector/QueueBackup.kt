@@ -18,7 +18,19 @@ object QueueBackup {
 
     fun parsePayload(raw: String): Snapshot {
         val root = BackupJson.objectValue(BackupJson.parse(raw))
-        BackupJson.keys(root, setOf("jobs"), setOf("current", "sessions"))
+        BackupJson.keys(root, setOf("jobs"), setOf("current", "sessions", "deferredRelabels"))
+        root["deferredRelabels"]?.let { requests ->
+            require(requests.isJsonArray && requests.asJsonArray.size() in 1..1000) { "Повреждён список отложенных замен." }
+            for (entry in requests.asJsonArray) {
+                val request = BackupJson.objectValue(entry)
+                BackupJson.keys(request, setOf("oldCode", "newScan"), setOf("inn", "environment", "helperPin"))
+                BackupJson.string(request, "oldCode", 31)
+                BackupJson.string(request, "newScan", 120)
+                for (key in listOf("inn", "environment", "helperPin")) {
+                    if (request.has(key)) BackupJson.string(request, key, 64)
+                }
+            }
+        }
         val jobs = root["jobs"]
         require(jobs != null && jobs.isJsonArray && jobs.asJsonArray.size() <= 10000) { "Неполный/слишком большой список заданий" }
         val current = root["current"]
@@ -52,6 +64,7 @@ object QueueBackup {
         }
         val sessionJson = root.remove("sessions")
         val snapshot = gson.fromJson(root, Snapshot::class.java)
+        snapshot.deferredRelabels?.forEach { it.validate() }
         val parsed = snapshot.jobs.toList() + listOfNotNull(snapshot.current)
         require(parsed.map { it.id }.toSet().size == parsed.size) { "Повтор идентификатора задания в файле" }
         for (j in parsed) {
