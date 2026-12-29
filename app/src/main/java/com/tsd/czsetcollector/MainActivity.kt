@@ -593,8 +593,10 @@ class MainActivity:AppCompatActivity() {
     }
     private fun showScanResult(message:String,error:Boolean=false,signal:ScanSignal?=null){scanResult=message;scanResultError=error;lastScanSignal=signal;render()}
 
-    private fun canRemoveSets() = !halted && !maintenance && !networkBusy && !editorOpen && !pairMode &&
-        dialogDepth == 0 && cameraDialog == null && snapshot.jobs.isNotEmpty()
+    private fun canManageBoxCodes() = !halted && !maintenance && !networkBusy && !editorOpen && !pairMode &&
+        dialogDepth == 0 && cameraDialog == null
+    private fun canRemoveSets() = canManageBoxCodes() && snapshot.jobs.isNotEmpty()
+    private fun canReplaceBox() = canManageBoxCodes() && (snapshot.jobs.isNotEmpty() || pc.url.isNotBlank())
 
     private fun saveMarkingDraft(draft: MarkingDraft) {
         val stream = markingFile.startWrite()
@@ -773,7 +775,7 @@ class MainActivity:AppCompatActivity() {
     }
 
     private fun openBoxScan(title: String, message: String, accept: (List<String>) -> (() -> Unit)) {
-        if (!foreground || !canRemoveSets()) return
+        if (!foreground || !canManageBoxCodes()) return
         clearScanInput()
         val input = EditText(this).apply {
             hint = "Код коробки"
@@ -836,7 +838,7 @@ class MainActivity:AppCompatActivity() {
     }
 
     private fun openBoxCamera(accept: (List<String>) -> (() -> Unit)) {
-        if (!foreground || !canRemoveSets()) return
+        if (!foreground || !canManageBoxCodes()) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             boxCameraAction = accept
             boxCameraPermission.launch(Manifest.permission.CAMERA)
@@ -873,29 +875,54 @@ class MainActivity:AppCompatActivity() {
 
     private fun openBoxReplacement() = openBoxScan("Заменить код коробки", "Считайте старую этикетку закрытой коробки.") { codes ->
         val found = CollectedSetRemoval.matchingBoxes(snapshot, codes)
-        require(found.isNotEmpty()) { "Такой коробки нет среди готовых наборов на ТСД." }
+        val normalized = codes.mapNotNull { runCatching { Codes.normalize(it) }.getOrNull() }.distinct()
+        require(found.isNotEmpty() || normalized.size == 1) { "Оставьте в кадре только старую этикетку коробки." }
         val next: () -> Unit = {
-            if (found.size == 1) readNewBoxCode(found.single())
-            else guardDialog().setTitle("Выберите набор")
-                .setItems(found.map(::describeForRemoval).toTypedArray()) { _, which ->
-                    b.root.post { readNewBoxCode(found[which]) }
-                }.setNegativeButton("Отмена", null).show()
+            when (found.size) {
+                0 -> findBoxOnPc(normalized.single())
+                1 -> readNewBoxCode(found.single())
+                else -> guardDialog().setTitle("Выберите набор")
+                    .setItems(found.map(::describeForRemoval).toTypedArray()) { _, which ->
+                        b.root.post { readNewBoxCode(found[which]) }
+                    }.setNegativeButton("Отмена", null).show()
+            }
         }
         next
     }
 
-    private fun readNewBoxCode(job: Job) {
-        if (!foreground || !canRemoveSets()) return
-        if (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true) {
-            val hint = when {
-                job.status == "DISAGGREGATED" -> "Этот код уже расформирован. Найдите код новой коробки в помощнике ПК."
-                job.status == "VERIFIED" -> "Откройте карточку набора в разделе «Обработанные» помощника ПК и нажмите «Заменить код коробки». Состав будет перенесён после подтверждения расформирования в ЧЗ."
-                job.documentId != null || job.status in setOf("SUBMITTING", "SUBMITTED", "PROCESSING", "UNKNOWN", "CHECK_REQUIRED") ->
-                    "Сначала проверьте в помощнике ПК результат отправки документа в Честный Знак."
-                else -> "Проверьте исходный набор в помощнике ПК. Если отправка в ЧЗ ещё не началась, замените код в его карточке."
+    private fun findBoxOnPc(old: String, local: Job? = null) {
+        withBoxPc({ it.findRelabelSources(old) }, { sources ->
+            val matches = if (local == null) sources else sources.filter {
+                it.job.environment == local.environment && it.job.inn == local.inn
             }
-            guardDialog().setTitle("Проверьте статус перед заменой").setMessage(hint)
+            when (matches.size) {
+                0 -> guardDialog().setTitle("Набор не найден среди сформированных")
+                    .setMessage("Если набор уже в очереди ПК, откройте его карточку и проверьте статус. Набор, который ещё ожидает подписи, можно исправить в его карточке.")
+                    .setPositiveButton("Понятно", null).show()
+                1 -> openRegisteredReplacement(matches.single())
+                else -> guardDialog().setTitle("Выберите набор в очереди ПК")
+                    .setItems(matches.map { describeForRemoval(it.job) }.toTypedArray()) { _, index ->
+                        b.root.post { openRegisteredReplacement(matches[index]) }
+                    }.setNegativeButton("Отмена", null).show()
+            }
+        })
+    }
+
+    private fun openRegisteredReplacement(source: BoxRelabelSource) {
+        val request = source.request
+        if (request != null) {
+            guardDialog().setTitle("Замена кода коробки")
+                .setMessage("Новый код …${request.newCode.takeLast(8)}.\n\n${request.description}")
                 .setPositiveButton("Понятно", null).show()
+        } else if (source.job.status == "VERIFIED") {
+            readNewBoxCode(source.job, registered = true)
+        } else toast("Эта коробка уже расформирована в ЧЗ. Проверьте её карточку на ПК.")
+    }
+
+    private fun readNewBoxCode(job: Job, registered: Boolean = false) {
+        if (!foreground || !canReplaceBox()) return
+        if (!registered && (!CollectedSetRemoval.canRemove(job) || job.transferStarted == true)) {
+            findBoxOnPc(job.setCode, job)
             return
         }
         openBoxScan("Считайте новую этикетку", "Используйте свободный код того же GTIN. Пачки остаются в закрытой коробке.") { codes ->
@@ -907,12 +934,51 @@ class MainActivity:AppCompatActivity() {
             val raw = readings.firstOrNull { MarkingCode.captured(it) != null } ?: readings.first()
             val code = CollectedSetRemoval.validateNewBox(snapshot, job, raw)
             val next: () -> Unit = {
-                if (foreground && canRemoveSets()) guardDialog().setTitle("Подтвердить замену этикетки?")
-                    .setMessage("${describeForRemoval(job)}\nНовый код …${code.takeLast(8)}.\n\nПодтвердите, что новая этикетка нанесена на эту коробку, а прежний код закрыт.")
+                val action = if (registered) "После подтверждения с УКЭП помощник сначала расформирует старый набор, затем сформирует новый."
+                    else "Подтвердите, что новая этикетка нанесена на эту коробку, а прежний код закрыт."
+                if (foreground && canReplaceBox()) guardDialog().setTitle("Подтвердить замену этикетки?")
+                    .setMessage("${describeForRemoval(job)}\nНовый код …${code.takeLast(8)}.\n\n$action")
                     .setNegativeButton("Отмена", null)
-                    .setPositiveButton("Заменить") { _, _ -> b.root.post { applyLocalSetChange(job, raw) } }.show()
+                    .setPositiveButton(if (registered) "Передать на ПК" else "Заменить") { _, _ ->
+                        b.root.post { if (registered) sendRelabel(job, raw) else applyLocalSetChange(job, raw) }
+                    }.show()
             }
             next
+        }
+    }
+
+    private fun sendRelabel(job: Job, raw: String) {
+        withBoxPc({ it.requestRelabel(job, raw) }, {
+            guardDialog().setTitle("Заявка принята на ПК")
+                .setMessage("Откройте в помощнике «Замена этикеток с ТСД» и подтвердите заявку с УКЭП. Чтобы проверить результат на ТСД, снова считайте старую этикетку в этом режиме.")
+                .setPositiveButton("Понятно", null).show()
+        }, { error ->
+            guardDialog().setTitle("Приём заявки не подтверждён").setMessage(error)
+                .setNegativeButton("Закрыть", null)
+                .setPositiveButton("Повторить") { _, _ -> b.root.post { sendRelabel(job, raw) } }.show()
+        })
+    }
+
+    private fun <T> withBoxPc(read: (PcClient) -> T, ready: (T) -> Unit, failed: (String) -> Unit = { toast(it) }) {
+        if (!foreground || !canManageBoxCodes()) return
+        val config = pc
+        if (config.url.isBlank()) { toast("Подключите помощник ПК для замены сформированного набора."); return }
+        networkBusy = true
+        render()
+        scope.launch {
+            val result = try {
+                Result.success(withContext(Dispatchers.IO) { read(PcClient(config)) })
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                Result.failure(error)
+            } finally {
+                networkBusy = false
+                render()
+            }
+            if (foreground && pc == config && canManageBoxCodes()) {
+                result.fold(ready) { failed(it.message ?: "Не удалось связаться с помощником ПК.") }
+            }
         }
     }
 
@@ -1619,8 +1685,8 @@ class MainActivity:AppCompatActivity() {
         b.btnViewQueue.isEnabled=!editorOpen&&!halted
         b.btnRemoveSet.isEnabled=canRemoveSets()
         b.btnRemoveSetFromProfiles.isEnabled=canRemoveSets()
-        b.btnReplaceBox.isEnabled=canRemoveSets()
-        b.btnReplaceBoxFromProfiles.isEnabled=canRemoveSets()
+        b.btnReplaceBox.isEnabled=canReplaceBox()
+        b.btnReplaceBoxFromProfiles.isEnabled=canReplaceBox()
         b.btnRefreshFromProfiles.isEnabled=!editorOpen&&!halted&&!maintenance&&!networkBusy
         val updateAvailable = !editorOpen && !halted && !maintenance && !networkBusy && !updateBusy
         b.btnCheckUpdate.isEnabled = updateAvailable

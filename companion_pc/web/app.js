@@ -8,6 +8,7 @@ let syncGroups=[],syncSupported=false,adminExpired=false,certBusy=false,busyActi
 let inspectedProblemCodes=[];
 let exportingFullCodes=false;
 let messageSource='action';
+let relabels=[],relabelSignature='';
 const SIGNABLE=new Set(['WAITING_SIGNATURE','BLOCKED']);
 const CHECKABLE=new Set(['WAITING_SIGNATURE','BLOCKED','SUBMITTED','PROCESSING','CHECK_REQUIRED','UNKNOWN']);
 const VIEW_LABELS={waiting:'Ожидают подписи',processing:'В обработке',processed:'Обработанные',problems:'Проблемы / отменённые'};
@@ -16,7 +17,8 @@ const cards=new Map();
 const groupKey=j=>JSON.stringify([j.inn,j.environment,j.pg||'grocery']);
 const groupLabel=j=>`ИНН ${j.inn} · ${j.environment==='production'?'PRODUCTION':'SANDBOX'} · ${j.pg||'grocery'}`;
 const jobView=j=>j.status==='WAITING_SIGNATURE'?'waiting':['VERIFIED','DISAGGREGATED'].includes(j.status)?'processed':['SUBMITTING','SUBMITTED','PROCESSING','CHECK_REQUIRED'].includes(j.status)?'processing':'problems';
-const selectable=j=>(SIGNABLE.has(j.status)&&!j.documentId)||CHECKABLE.has(j.status);
+const isRelabelTarget=j=>relabels.some(request=>request.targetId===j.id);
+const selectable=j=>CHECKABLE.has(j.status)&&(!SIGNABLE.has(j.status)||!isRelabelTarget(j));
 const visibleJobs=()=>jobs.filter(j=>jobView(j)===view&&(!$('groupFilter').value||groupKey(j)===$('groupFilter').value));
 const selectedJobs=()=>jobs.filter(j=>chosen.has(j.id));
 const problemExportJobs=()=>chosen.size?selectedJobs():visibleJobs();
@@ -88,6 +90,7 @@ function operationText(operation){
  const counts=hasCounts?`Состав подтверждён: ${o.verified}/${o.total} · ожидают проверки: ${o.pending}${o.rejected?' · отклонены: '+o.rejected:''}`:'';
  if(o.action==='code-check')return '';
  if(o.action==='transfer-box')return ['Замена кода коробки: '+(states[o.state]||o.state),active?stages[o.stage]:'',o.result||o.error||''].filter(Boolean).join(' · ');
+ if(o.action==='process-relabel')return ['Замена с ТСД: '+(states[o.state]||o.state),active?stages[o.stage]:'',o.result||o.error||''].filter(Boolean).join(' · ');
  if(o.action==='preflight')return ['Предварительная проверка: '+(states[o.state]||o.state),o.passed!==undefined?'Готовы: '+o.passed+' · проблемные: '+o.failed:'',o.error||''].filter(Boolean).join(' · ');
  if(o.action==='submit'){
   const issue=o.verificationError||o.error||'';
@@ -245,8 +248,8 @@ function updateCard(j){
  c.meta.textContent=`${j.environment==='production'?'PRODUCTION — РЕАЛЬНЫЙ ЧЗ':'SANDBOX — ТЕСТОВЫЙ КОНТУР'} · ИНН ${j.inn} · ${j.children.length} пачек · ${j.pg||'grocery'}`;
  if(Number.isInteger(j.fullCodeCount))c.meta.textContent+=` · полные коды ${j.fullCodeCount}/${j.children.length+1}`;
  c.status.textContent=j.statusRu;c.status.className='status'+(j.status==='VERIFIED'?' success':['UNKNOWN','REJECTED','BLOCKED'].includes(j.status)?' error':'');
- c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId;
- c.relabel.hidden=j.status!=='VERIFIED'&&(!SIGNABLE.has(j.status)||!!j.documentId);
+ c.detail.textContent=j.detail||'';c.detail.className=j.status==='BLOCKED'?'error mono issue-detail':'issue-detail';c.replaceBox.hidden=j.status!=='BLOCKED'||!!j.documentId||isRelabelTarget(j);
+ c.relabel.hidden=relabels.some(request=>request.jobId===j.id)||(j.status!=='VERIFIED'&&(!SIGNABLE.has(j.status)||!!j.documentId||isRelabelTarget(j)));
  if(j.boxTransfer&&c.transferCode!==j.boxTransfer.newCode){c.transferCode=j.boxTransfer.newCode;c.newBox.value=c.transferCode;}
  c.relabelButton.textContent=j.boxTransfer?'Проверить расформирование':j.status==='VERIFIED'?'Подписать расформирование':'Подтвердить замену';
  c.relabelHint.textContent=j.boxTransfer?(j.boxTransfer.documentId?`Документ расформирования ${j.boxTransfer.documentId}`:'Ожидается подтверждение результата в ЧЗ.'):
@@ -261,8 +264,53 @@ function updateCard(j){
  }
  return c.card;
 }
+function relabelStatus(request){
+ if(request.targetState==='VERIFIED')return 'Новый набор сформирован. Состав подтверждён.';
+ if(request.formationId)return request.targetState==='REJECTED'?'ЧЗ отклонил формирование.':'Документ формирования принят. Ожидается подтверждение состава.';
+ if(request.targetState==='UNKNOWN')return 'Результат отправки неизвестен. Помощник проверяет статус нового кода.';
+ if(request.targetId)return request.running?'Подписывается формирование нового набора.':'Пачки освобождены. Ожидается продолжение формирования.';
+ if(request.disaggregationId)return request.running?'Ожидается освобождение пачек в ЧЗ.':'Документ расформирования принят. Продолжите заявку для проверки.';
+ if(request.started)return 'Приём расформирования не подтверждён. Проверяется фактический статус старого кода.';
+ return request.running?'Помощник проверяет старый состав и новую этикетку.':'Заявка с ТСД ожидает подтверждения.';
+}
+function drawRelabels(){
+ const section=$('relabelSection'), list=$('relabelRequests');section.hidden=!relabels.length;
+ const signature=JSON.stringify(relabels);
+ if(signature===relabelSignature)return;
+ relabelSignature=signature;
+ list.replaceChildren(...relabels.map(request=>{
+  const card=text('article','','job');
+  card.append(text('p',groupLabel(request),'meta'),text('p',`${request.oldCode} → ${request.newCode}`,'title mono'),text('p',relabelStatus(request),'status'));
+  if(request.disaggregationId)card.append(text('p',`Расформирование · ${request.disaggregationId}`,'mono'));
+  if(request.formationId)card.append(text('p',`Формирование · ${request.formationId}`,'mono'));
+  if(request.issue || request.targetState==='REJECTED')card.append(text('p',request.issue||request.targetDetail,'error issue-detail'));
+  if(!request.running&&!request.formationId&&request.targetState!=='VERIFIED'&&request.targetState!=='UNKNOWN'){
+   const proceed=text('button',request.started?'Продолжить замену':'Подтвердить оба документа','primary');
+   proceed.onclick=run(async()=>{
+    if(working||busy)throw Error('Дождитесь завершения операции');
+    const thumb=$('certificates').value;if(!thumb)throw Error('Выберите сертификат УКЭП.');
+    const certificate=certs.find(item=>item.thumbprint===thumb);
+    if(!confirm(`Подтвердить расформирование старого набора и формирование нового?\n${groupLabel(request)}\n${request.oldCode} → ${request.newCode}\nСертификат: ${certificate?.subject||thumb}\n\nФормирование начнётся после подтверждения освобождения каждой пачки в ЧЗ.`))return;
+    busy=true;updateActions();
+    try{await api('/api/process-relabel',{id:request.jobId,thumbprint:thumb,confirmed:true});working=true;message('Замена запущена. При запросе введите PIN КриптоПро.');await refresh();}finally{busy=false;updateActions();}
+   });
+   card.append(proceed);
+  }
+  if(!request.running&&!request.started){
+   const cancel=text('button','Отменить заявку');
+   cancel.onclick=run(async()=>{
+    if(working||busy)throw Error('Дождитесь завершения операции');
+    if(!confirm('Отменить заявку с ТСД и освободить новую этикетку для другой заявки?'))return;
+    busy=true;updateActions();try{await api('/api/cancel-relabel',{id:request.jobId,confirmed:true});await refresh();}finally{busy=false;updateActions();}
+   });
+   card.append(cancel);
+  }
+  return card;
+ }));
+}
 function draw(){
  updateGroups();pruneSelection();
+ drawRelabels();
  drawSync();
  for(const [name,label] of Object.entries(VIEW_LABELS)){
   const tab=$('tab-'+name);tab.textContent=`${label} (${jobs.filter(j=>jobView(j)===name).length})`;tab.setAttribute('aria-pressed',String(view===name));
@@ -279,7 +327,7 @@ async function refresh(){
  if(refreshing||adminExpired)return;
  refreshing=true;updateActions();
  try{
-  const data=await api('/api/state');jobs=data.jobs;
+  const data=await api('/api/state');jobs=data.jobs;relabels=data.relabels||[];
   syncSupported=Array.isArray(data.syncGroups);syncGroups=data.syncGroups||[];
   selectionLimit=Number.isInteger(data.selectionLimit)&&data.selectionLimit>0&&data.selectionLimit<=500?data.selectionLimit:50;
   $('version').textContent='Версия '+data.version+' · опытная сборка';$('dataDir').textContent=data.dataDir;

@@ -49,8 +49,7 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(len(reopened.all()),1)
             document['status']='CHECKED_OK'
             records[j['setCode']]['child']=[]
-            with self.assertRaisesRegex(ValidationError,'Уже вложен'):
-                Engine(reopened).transfer_registered_box(row,None,api,signer)
+            self.assertIn('показывает пачки в старой коробке',Engine(reopened).transfer_registered_box(row,None,api,signer))
             for code in j['children']: records[code].pop('parent')
             Engine(reopened).transfer_registered_box(row,new,api,signer)
             self.assertEqual(len(calls),1)
@@ -83,6 +82,42 @@ class DiagnosticTests(unittest.TestCase):
             for code in j['children']: records[code].pop('parent')
             self.assertIn('Состав перенесён',Engine(reopened).transfer_registered_box(row,None,api,signer))
             self.assertEqual(len(signer.calls),1)
+
+    def test_terminal_request_submits_two_documents_in_order_across_reopen(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'queue.sqlite3'
+            store=Store(path)
+            j=job();store.enqueue(j);source=store.change(j['id'],'VERIFIED')
+            new=cis(j['setCode'][2:16],9003)
+            store.request_relabel(j['id'],j['setCode'],new)
+            records=infos(j,complete=True)
+            records[new]=dict(records[j['setCode']],status='APPLIED',child=[])
+            for code in j['children']: records[code]['parent']=j['setCode']
+            documents=[]
+            doc_status={'status':'IN_PROGRESS'}
+            def send(method,path,payload):
+                documents.append((payload['type'],json.loads(base64.b64decode(payload['product_document']))))
+                return str(uuid.uuid4())
+            api=SimpleNamespace(codes=lambda codes:{code:records[code] for code in codes},call=send,
+                                document_info=lambda _:doc_status)
+            signer=FakeSigner()
+            self.assertTrue(Engine(store).advance_relabel(source,api,signer))
+            self.assertEqual([name for name,_ in documents],['DISAGGREGATION_DOCUMENT'])
+            reopened=Store(path)
+            self.assertTrue(Engine(reopened).advance_relabel(source,api,signer))
+            self.assertEqual(len(documents),1)
+            doc_status['status']='CHECKED_OK'
+            records[j['setCode']]['child']=[]
+            self.assertTrue(Engine(reopened).advance_relabel(source,api,signer))
+            self.assertEqual(len(documents),1)
+            for code in j['children']: del records[code]['parent']
+            self.assertFalse(Engine(reopened).advance_relabel(source,api,signer))
+            self.assertEqual(documents[1],('SETS_AGGREGATION',{'participantId':j['inn'],
+                'aggregationUnits':[{'unitSerialNumber':new,'sntins':j['children']}]}))
+            self.assertFalse(Engine(Store(path)).advance_relabel(reopened.get(j['id']),api,signer))
+            self.assertEqual(len(documents),2)
+            self.assertEqual(len(signer.calls),2)
+            self.assertEqual(reopened.relabel_requests()[0]['targetState'],'SUBMITTED')
 
     def test_actual_status_errors_are_all_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

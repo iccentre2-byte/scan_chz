@@ -56,6 +56,26 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(status,200)
         self.assertEqual(json.loads(response)['job']['children'],original['children'])
         self.assertEqual(self.state.store.get(row['id'])['status'],'CANCELLED_LOCAL')
+    def test_terminal_relabel_is_durable_and_has_no_signing_access(self):
+        original=job();self.state.store.enqueue(original)
+        self.state.store.change(original['id'],'VERIFIED')
+        old=original['setCode'];new=old[:18]+'0000000000501'
+        payload={'id':original['id'],'old':old,'new':new+'\x1d93DATA'}
+        with patch('server.WindowsSigner') as signer,patch('server.TrueApi') as api:
+            self.assertEqual(self.request(True,'/v1/relabels',payload,auth=False)[0],401)
+            for _ in range(2):
+                status,raw=self.request(True,'/v1/relabels',payload)
+                self.assertEqual((status,json.loads(raw)),(200,{'jobId':original['id'],'oldCode':old,'newCode':new}))
+            self.assertEqual(self.request(True,'/v1/relabels',dict(payload,new=old[:18]+'0000000000502'))[0],400)
+            status,raw=self.request(True,'/v1/relabels/lookup',{'old':old})
+            self.assertEqual(status,200)
+            self.assertEqual(json.loads(raw)['requests'][0]['newCode'],new)
+            self.assertFalse(json.loads(raw)['requests'][0]['started'])
+            self.assertEqual(self.request(True,'/api/process-relabel',dict(payload,confirmed=True))[0],404)
+            self.assertEqual(self.request(False,'/api/process-relabel',dict(payload,confirmed=False))[0],400)
+            signer.assert_not_called();api.assert_not_called()
+        self.assertEqual(self.request(False,'/api/cancel-relabel',{'id':original['id'],'confirmed':True})[0],200)
+        self.assertIsNone(self.state.store.relabel_request(original['id']))
     def test_full_codes_upload_export_and_retry_do_not_change_the_set_document(self):
         j=job()
         first=j['children'][0]

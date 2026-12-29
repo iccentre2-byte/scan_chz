@@ -64,6 +64,7 @@ class State:
         self.sessions={}; self.operations={}; self.op_lock=threading.RLock(); self.worker=concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self.api_lock=threading.RLock(); self.stop=threading.Event(); self.advertise=advertise
         self.sync_lock=threading.RLock(); self.sync_records={}
+        self.relabel_approvals={}
     def addresses(self):
         result=[]
         if self.advertise: result=[self.advertise]
@@ -87,10 +88,18 @@ class State:
             result['pairing']='CZPAIR1:'+base64.urlsafe_b64encode(dumps(pair).encode()).decode().rstrip('=')
         return result
     def schedule(self, action, payload):
-        if action not in {'submit','refresh','login-check','preflight','code-check','transfer-box'}: raise ValidationError('Неизвестная операция')
+        if action not in {'submit','refresh','login-check','preflight','code-check','transfer-box','process-relabel'}: raise ValidationError('Неизвестная операция')
         if payload.get('confirmed') is not True: raise ValidationError('Нужно явное подтверждение на ПК')
-        if action=='transfer-box':
+        if action in {'transfer-box','process-relabel'}:
             job=self.store.get(str(uuid.UUID(payload.get('id',''))))
+            request=self.store.relabel_request(job['id'])
+            if action=='process-relabel':
+                if not request or job['status'] not in {'VERIFIED','DISAGGREGATED'}:
+                    raise ValidationError('Заявка с ТСД уже недоступна')
+                if job['id'] in self.relabel_approvals:
+                    raise ValidationError('Помощник уже обрабатывает эту заявку')
+                return self.enqueue_operation(action,[job],payload)
+            if request: raise ValidationError('Откройте заявку с ТСД в разделе «Замена этикеток с ТСД»')
             if job['status']!='VERIFIED' or not hmac.compare_digest(job['payloadHash'],str(payload.get('hash',''))):
                 raise ValidationError('Набор изменился. Обновите список')
             new=payload.get('new')
@@ -118,12 +127,15 @@ class State:
         if not isinstance(items,list) or not 1<=len(items)<=MAX_SELECTION: raise ValidationError(f'Выберите от 1 до {MAX_SELECTION} наборов')
         snapshot=[]; seen=set()
         rows=self.store.get_many([str(uuid.UUID(item['id'])) for item in items])
+        relabel_targets=self.store.relabel_targets() if action=='submit' else set()
         for item,j in zip(items,rows):
             if j['id'] in seen: raise ValidationError('Повтор задания')
             if not hmac.compare_digest(j['payloadHash'], str(item.get('hash',''))):
                 raise ValidationError('Состав изменился. Обновите окно и проверьте ещё раз')
             if action in {'submit','preflight'} and (j['status'] not in {'WAITING_SIGNATURE','BLOCKED'} or j['documentId']):
                 raise ValidationError('В выборе есть уже отправленный набор; повторная отправка запрещена')
+            if j['id'] in relabel_targets:
+                raise ValidationError('Продолжите формирование через заявку на замену с ТСД')
             seen.add(j['id']); snapshot.append(j)
         if len({(j['inn'],j['environment'],j['pg']) for j in snapshot})!=1:
             raise ValidationError('За один раз выбирайте наборы одного ИНН, контура и товарной группы')
@@ -204,6 +216,10 @@ class State:
                 if action=='transfer-box':
                     result=self.engine.transfer_registered_box(first,codes,api,signer)
                     with self.op_lock:op.update(done=1,result=result)
+                elif action=='process-relabel':
+                    self.relabel_approvals[first['id']]=(api,signer,time.time())
+                    self.advance_relabel(first,api,signer)
+                    with self.op_lock:op.update(done=1,result='Текущий этап показан в заявке с ТСД.')
                 elif action=='preflight':
                     failed=self.engine.check_unsent(ids,api)
                     with self.op_lock:op.update(done=len(ids),failed=len(failed),passed=len(ids)-len(failed))
@@ -225,6 +241,7 @@ class State:
                 self.record_sync(group,lastSuccess=time.time(),error='',sessionExpired=False)
             with self.op_lock:op['state']='DONE';op['finishedAt']=time.time()
         except Exception as e:
+            if action=='process-relabel': self.store.relabel_issue(jobs[0]['id'],self.safe_error(e,api))
             self.sync_failure(group,e,api)
             with self.op_lock:op.update(state='ERROR',error=self.safe_error(e,api),finishedAt=time.time())
     def poll(self):
@@ -233,6 +250,13 @@ class State:
     def poll_once(self):
         if not self.api_lock.acquire(blocking=False):return
         try:
+            for ident,(api,signer,approved_at) in list(self.relabel_approvals.items()):
+                if time.time()-approved_at>SESSION_TTL:
+                    self.relabel_approvals.pop(ident,None)
+                    self.store.relabel_issue(ident,'Время входа в ЧЗ истекло. Продолжите заявку на ПК.')
+                    continue
+                try:self.advance_relabel(self.store.get(ident),api,signer)
+                except Exception:pass  # The request records its error and can be resumed on the PC.
             groups=collections.defaultdict(list)
             for j in self.store.all():
                 if j['status'] in PENDING:groups[self.group_key(j)].append(j['id'])
@@ -246,6 +270,23 @@ class State:
                     self.record_sync(group,lastSuccess=time.time(),error='',sessionExpired=False)
                 except Exception as error:self.sync_failure(group,error,api)
         finally:self.api_lock.release()
+
+    def advance_relabel(self, source, api, signer):
+        ident=source['id']
+        try:
+            if not self.engine.advance_relabel(source,api,signer):
+                self.relabel_approvals.pop(ident,None)
+            self.store.relabel_issue(ident,'')
+        except Exception as error:
+            self.store.relabel_issue(ident,self.safe_error(error,api))
+            if isinstance(error,ApiError) and error.http_status in {None,408,429,500,502,503,504}:
+                return  # Subsequent passes inspect persisted document state before any signing.
+            self.relabel_approvals.pop(ident,None)
+            raise
+
+    def public_relabels(self, ident=None):
+        return [dict(request,running=request['jobId'] in self.relabel_approvals)
+                for request in self.store.relabel_requests(ident)]
     def public_sync(self,jobs=None):
         groups=collections.defaultdict(collections.Counter)
         for j in self.store.all() if jobs is None else jobs:
@@ -377,6 +418,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.response(200,self.state.catalog.publish(self.read_json())); return
             if path=='/v1/catalog/read' and method=='POST':
                 self.response(200,self.state.catalog.read(self.read_json())); return
+            if path=='/v1/relabels/lookup' and method=='POST':
+                jobs=self.state.store.relabel_sources(self.read_json()['old'])
+                self.response(200,{'jobs':jobs,'requests':[request for job in jobs
+                              for request in self.state.public_relabels(job['id'])]}); return
+            if path=='/v1/relabels' and method=='POST':
+                body=self.read_json(); ident=str(uuid.UUID(body['id']))
+                request=self.state.store.request_relabel(ident,body['old'],body['new'])
+                self.response(200,{'jobId':ident,'oldCode':normalize_code(body['old']),
+                                   'newCode':normalize_code(request['new_scan'])}); return
             if path.startswith('/v1/jobs/') and method=='GET':
                 ident=str(uuid.UUID(path.split('/')[-1]))
                 try: job=self.state.store.get(ident)
@@ -386,7 +436,8 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/state' and method=='GET':
             jobs=self.state.public_jobs()
             self.response(200,{'version':VERSION,'jobs':jobs,'syncGroups':self.state.public_sync(jobs),
-                       'operations':self.state.public_operations(jobs),'selectionLimit':MAX_SELECTION,'dataDir':str(self.state.data_dir)}); return
+                       'operations':self.state.public_operations(jobs),'relabels':self.state.public_relabels(),
+                       'selectionLimit':MAX_SELECTION,'dataDir':str(self.state.data_dir)}); return
         if path=='/api/catalog/read' and method=='POST':
             self.response(200,self.state.catalog.read(self.read_json())); return
         if path in ('/api/jobs/export-full-codes','/api/jobs/export-full-problems') and method=='POST':
@@ -413,12 +464,23 @@ class Handler(BaseHTTPRequestHandler):
             self.response(200,stream.getvalue(),'image/svg+xml'); return
         if path=='/api/certificates' and method=='POST':
             self.read_json(); self.response(200,{'certificates':certificates()}); return
-        if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check','/api/transfer-box') and method=='POST':
+        if path in ('/api/submit','/api/refresh','/api/login-check','/api/preflight','/api/code-check','/api/transfer-box','/api/process-relabel') and method=='POST':
             self.response(202,self.state.schedule(path.split('/')[-1],self.read_json())); return
+        if path=='/api/cancel-relabel' and method=='POST':
+            body=self.read_json()
+            if body.get('confirmed') is not True: raise ValidationError('Нужно подтвердить отмену')
+            with self.state.op_lock:
+                if any(x['state'] in ('QUEUED','RUNNING') for x in self.state.operations.values()):
+                    raise ValidationError('Дождитесь завершения операции')
+                if not self.state.api_lock.acquire(blocking=False): raise ValidationError('Помощник сейчас проверяет ЧЗ')
+                try:self.state.store.cancel_relabel(self.state.store.get(str(uuid.UUID(body['id']))))
+                finally:self.state.api_lock.release()
+            self.response(200,{'cancelled':True}); return
         if path in ('/api/replace-child','/api/replace-box') and method=='POST':
             body=self.read_json()
             if body.get('confirmed') is not True: raise ValidationError('Нужно подтвердить замену')
             ident=str(uuid.UUID(body['id']))
+            if self.state.store.is_relabel_target(ident): raise ValidationError('Состав закреплён заявкой на замену с ТСД')
             with self.state.op_lock:
                 if any(x['state'] in ('QUEUED','RUNNING') for x in self.state.operations.values()):
                     raise ValidationError('Дождитесь завершения операции')
@@ -439,8 +501,11 @@ class Handler(BaseHTTPRequestHandler):
                 if any(x['state'] in ('QUEUED','RUNNING') for x in self.state.operations.values()):
                     raise ValidationError('Дождитесь завершения операции подписи/проверки')
                 # Validate ALL entries before making any cancellation.
+                relabel_targets=self.state.store.relabel_targets()
                 for item in items:
                     j=self.state.store.get(str(uuid.UUID(item['id'])))
+                    if j['id'] in relabel_targets:
+                        raise ValidationError('Продолжите формирование через заявку на замену с ТСД')
                     if j['payloadHash']!=item.get('hash') or j['status'] not in {'WAITING_SIGNATURE','BLOCKED'} or j['documentId']:
                         raise ValidationError('В выборе есть уже отправленный/изменившийся набор')
                 result=[self.state.store.cancel_unsent(x['id'],x['hash']) for x in items]
